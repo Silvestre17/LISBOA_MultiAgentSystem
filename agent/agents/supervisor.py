@@ -59,6 +59,14 @@ _TERSE_ROUTE_TOPIC_RE = re.compile(
     r"tourists|casal|casais|couples?|grupos?|groups?|vegetarian[oa]?s?|vegan[oa]?s?|idosos|seniors?|estudantes|"
     r"students?|noite|night|bebes|babies|caes|dogs?|pets?|dicas|tips|ideias|ideas)\b"
 )
+# The Lisboa Card is a product (validity, benefits, transport included, guide
+# content); its words such as "transportes" must not send it to the transport agent.
+_LISBOA_CARD_RE = re.compile(r"\b(?:lisboa|lisbon)\s+card\b")
+# A journey in the same message still needs the transport agent.
+_JOURNEY_REQUEST_RE = re.compile(
+    r"\b(?:como\s+(?:vou|chego|ir|posso\s+ir)|how\s+(?:do|can|should)\s+i\s+(?:get|go)|"
+    r"from\s+\S.{0,80}?\s+to\s+\S|de\s+\S.{0,80}?\s+(?:para|ate)\s+\S)"
+)
 
 
 # A comparison without a direct answer is asked once more, then routed normally.
@@ -1292,6 +1300,14 @@ class SupervisorAgent(BaseAgent):
             return {
                 "reasoning": "Direct unsupported ride-hailing transport override",
                 "agents": ["transport"],
+                "direct_response": None,
+            }
+        if _LISBOA_CARD_RE.search(message_lower) and not cls._looks_like_weather_query(message_lower):
+            if _JOURNEY_REQUEST_RE.search(message_lower):
+                return None
+            return {
+                "reasoning": "Direct Lisboa Card override",
+                "agents": ["researcher"],
                 "direct_response": None,
             }
         if cls._is_weather_only_outdoor_decision_query(user_message):

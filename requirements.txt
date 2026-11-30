@@ -16,7 +16,7 @@
 # Core LangChain Framework
 # -----------------------------------------------------------------------------
 langchain==1.2.10             # Latest validated LangChain package for this repository as of 2026-03, on Python 3.10
-langchain-core==1.2.18        # Core runtime aligned with LangChain 1.2 and LangGraph 1.0.10
+langchain-core==1.3.3         # Includes the 2026-05 deserialization security fixes
 langgraph==1.0.10             # Latest validated LangGraph release for this repository as of 2026-03, used by the worker subgraphs
 langgraph-prebuilt==1.0.8     # Pin 2026-04 stable prebuilt build; newer 1.0.x releases can fail importing ExecutionInfo/ServerInfo on cloud deploys
 langchain-text-splitters==1.1.1  # Text splitting utilities aligned with the LangChain 1.2 stack
@@ -25,6 +25,8 @@ langchain-text-splitters==1.1.1  # Text splitting utilities aligned with the Lan
 # LLM Provider Integrations
 # -----------------------------------------------------------------------------
 langchain-openai==1.1.11      # OpenAI GPT models & Azure OpenAI Service
+httpx==0.28.1                 # Validated visitor transport interface
+httpcore==1.0.9               # Public-address connection backend used by visitor models
 
 # -----------------------------------------------------------------------------
 # Language Detection (for multilingual input handling)
@@ -57,9 +59,9 @@ requests==2.32.5              # HTTP client for API calls
 tqdm==4.67.3                  # Progress bars
 protobuf==6.33.5              # Protocol Buffers for data serialization
 gtfs-realtime-bindings==2.0.0 # GTFS real-time protocol bindings
-urllib3==2.6.3                # Explicit transport dependency used by Metro tool
-certifi==2026.1.4             # SSL certificate bundle used by Metro tool
-cryptography==44.0.1          # X.509 parsing for dynamic Metro TLS chain completion
+urllib3==2.8.0                # Includes the 2026-09 streaming and proxy TLS fixes
+certifi==2026.10.19           # Current CA trust bundle used by Metro tool
+cryptography==50.0.2          # Patched OpenSSL wheels and X.509 chain verification
 
 # Scraping extras such as beautifulsoup4/lxml are kept out of the production
 # deploy path because the Streamlit app does not import the webscraping scripts
@@ -68,7 +70,7 @@ cryptography==44.0.1          # X.509 parsing for dynamic Metro TLS chain comple
 # -----------------------------------------------------------------------------
 # Document Processing (for RAG ingestion)
 # -----------------------------------------------------------------------------
-pypdf==6.4.2                  # PDF text extraction
+pypdf==7.0.1                  # PDF parsing security fixes through 2026-11
 wikipedia==1.4.0              # Wikipedia API wrapper
 duckduckgo-search==8.1.1      # DuckDuckGo search tool
 ddgs==9.14.2                  # Required by DuckDuckGoSearchAPIWrapper

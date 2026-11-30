@@ -32,6 +32,7 @@ import ipaddress
 import re
 import socket
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
@@ -172,6 +173,46 @@ class _PublicAddressTransport(httpx.HTTPTransport):
             network_backend=_PublicAddressBackend(),
         )
 
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        """Send a request and bound what the visitor endpoint can return.
+
+        The clients are shared by every session, so provider cookies are
+        dropped before they reach the client's cookie jar.
+        """
+        request.headers["accept-encoding"] = "identity"
+        response = super().handle_request(request)
+        response.headers.pop("set-cookie", None)
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            response.close()
+            raise httpx.RemoteProtocolError("Compressed visitor model responses are refused.", request=request)
+        response.stream = _BoundedResponseStream(response.stream)
+        return response
+
+
+# A full answer is far below this size; a larger or endless body is refused
+# before it can exhaust the memory every session shares.
+VISITOR_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+VISITOR_MAX_RESPONSE_SECONDS = 600
+
+
+class _BoundedResponseStream(httpx.SyncByteStream):
+    """Response body that stops at a size and a duration limit."""
+
+    def __init__(self, stream: httpx.SyncByteStream) -> None:
+        self._stream = stream
+
+    def __iter__(self):
+        received = 0
+        deadline = time.monotonic() + VISITOR_MAX_RESPONSE_SECONDS
+        for chunk in self._stream:
+            received += len(chunk)
+            if received > VISITOR_MAX_RESPONSE_BYTES or time.monotonic() > deadline:
+                raise httpx.RemoteProtocolError("Visitor model response exceeds the size or time limit.")
+            yield chunk
+
+    def close(self) -> None:
+        self._stream.close()
+
 
 class _RefusingAsyncTransport(httpx.AsyncBaseTransport):
     """Async transport that refuses every request.
@@ -242,8 +283,8 @@ class LLMConnection:
             LLMConnection: Normalized connection.
 
         Raises:
-            ValueError: ``invalid_base_url``, ``missing_model``, ``private_host``
-                or ``connection``; the message is a reason code that never
+            ValueError: ``invalid_base_url``, ``missing_model``, ``https_required``,
+                ``private_host`` or ``connection``; the message is a reason code that never
                 contains the input values.
         """
         base_url = (base_url or "").strip()
@@ -257,6 +298,8 @@ class LLMConnection:
         if not model:
             raise ValueError("missing_model")
         if not Config.ALLOW_PRIVATE_LLM_HOSTS:
+            if parts.scheme != "https":
+                raise ValueError("https_required")
             _resolve_public_addresses(parts.hostname)
         if parts.hostname.endswith(".azure.com") and "/v1" not in parts.path:
             base_url = _azure_v1_base_url(base_url)
@@ -571,6 +614,9 @@ class LLMFactory:
             "stream_usage": True,
             "timeout": timeout,
             "max_retries": max_retries,
+            # Same output cap as the server models: an unbounded answer from a
+            # visitor endpoint would make every cleaning pass slower.
+            "max_tokens": 16384,
         }
         # Reasoning effort stays at the provider default: accepted values differ
         # between models and providers, and a rejected value would fail every call.

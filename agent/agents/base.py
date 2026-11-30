@@ -23,6 +23,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from agent.llm_factory import LLMConnection
+from agent.utils.json_blocks import iter_json_code_blocks
 from agent.utils.langsmith_tracing import deadline_executor
 
 try:
@@ -271,6 +272,37 @@ def get_agent_llm(
 # ==========================================================================
 
 
+def _strip_think_blocks(content: str) -> str:
+    """
+    Removes ``<think>...</think>`` reasoning blocks in linear time.
+
+    A regex with a lazy ``.*?`` rescans the rest of the text for every unclosed
+    ``<think>``, which a crafted model answer can make quadratic.
+
+    Args:
+        content (str): Model answer.
+
+    Returns:
+        str: The answer without closed blocks (and the whitespace after them)
+        and without anything from an unclosed ``<think>`` onwards.
+    """
+    parts = []
+    position = 0
+    while True:
+        start = content.find("<think>", position)
+        if start < 0:
+            parts.append(content[position:])
+            break
+        parts.append(content[position:start])
+        end = content.find("</think>", start)
+        if end < 0:
+            break
+        position = end + len("</think>")
+        while position < len(content) and content[position].isspace():
+            position += 1
+    return "".join(parts)
+
+
 def clean_response(content: str, _print: bool = True) -> str:
     """
     Cleans model-specific artifacts from the response.
@@ -330,37 +362,37 @@ def clean_response(content: str, _print: bool = True) -> str:
         # "Step-by-step:" internal reasoning
         r"Step-by-step:\s*\n.*(?:Check if|If not|Use tools).*",
         # "Wait -" reasoning pattern
-        r"\n\s*Wait\s*[-–]\s*.*(?:\n.*)*",
+        r"\n[ \t]*Wait\s*[-–]\s*.*(?:\n.*)*",
         # "But wait" reasoning pattern
-        r"\n\s*But wait\s*[-–]?\s*.*(?:\n.*)*",
+        r"\n[ \t]*But wait\s*[-–]?\s*.*(?:\n.*)*",
         # "Let me check" / "Let me recheck" internal reasoning
-        r"\n\s*Let me (?:check|recheck).*(?:\n.*)*",
+        r"\n[ \t]*Let me (?:check|recheck).*(?:\n.*)*",
         # "Therefore," followed by internal logic
-        r"\n\s*Therefore,\s*(?:I must|we must|from|the).*(?:\n.*)*",
+        r"\n[ \t]*Therefore,\s*(?:I must|we must|from|the).*(?:\n.*)*",
         # "So final response:" marker
-        r"\n\s*So final response:.*(?:\n.*)*",
+        r"\n[ \t]*So final response:.*(?:\n.*)*",
         # "Final output:" marker
-        r"\n\s*Final output[:\s].*(?:\n.*)*",
+        r"\n[ \t]*Final output[:\s].*(?:\n.*)*",
         # Checkmarks at the end of reasoning
-        r"\n\s*✅\s*(?:Language|No origin|Clear)[^\n]*(?:\n.*)*$",
+        r"\n[ \t]*✅\s*(?:Language|No origin|Clear)[^\n]*(?:\n.*)*$",
         # "Ah!" discovery pattern
-        r"\n\s*Ah!.*(?:\n.*)*",
+        r"\n[ \t]*Ah!.*(?:\n.*)*",
         # "So from Rossio to..." planning pattern
-        r"\n\s*So from [A-Z][a-z]+ to (?:airport|[A-Z]).*(?:\n.*)*",
+        r"\n[ \t]*So from [A-Z][a-z]+ to (?:airport|[A-Z]).*(?:\n.*)*",
         # "But is there a..." questioning pattern
-        r"\n\s*But is there a.*(?:\n.*)*",
+        r"\n[ \t]*But is there a.*(?:\n.*)*",
         # "This is correct and follows all rules" reasoning marker
-        r"\n\s*This is correct and follows all rules.*(?:\n.*)*",
+        r"\n[ \t]*This is correct and follows all rules.*(?:\n.*)*",
         # "No hallucination" marker
-        r"\n\s*No hallucination.*(?:\n.*)*",
+        r"\n[ \t]*No hallucination.*(?:\n.*)*",
         # "The CP train lines:" internal knowledge dump
-        r"\n\s*The CP train lines:.*(?:\n.*)*",
+        r"\n[ \t]*The CP train lines:.*(?:\n.*)*",
         # "The metro lines are:" internal knowledge dump
-        r"\n\s*The metro lines are:.*(?:\n.*)*",
+        r"\n[ \t]*The metro lines are:.*(?:\n.*)*",
         # "Actually, the" reasoning
-        r"\n\s*Actually, the.*(?:\n.*)*",
+        r"\n[ \t]*Actually, the.*(?:\n.*)*",
         # "The only train line" reasoning
-        r"\n\s*The only train line.*(?:\n.*)*",
+        r"\n[ \t]*The only train line.*(?:\n.*)*",
     ]
 
     for pattern in thinking_patterns:
@@ -368,10 +400,7 @@ def clean_response(content: str, _print: bool = True) -> str:
             pattern, "", content, flags=re.DOTALL | re.MULTILINE | re.IGNORECASE
         )
 
-    # Remove <think>...</think> blocks (Qwen3 reasoning) - handles multiline
-    content = re.sub(r"<think>.*?</think>\s*", "", content, flags=re.DOTALL)
-    # Remove dangling <think> blocks when the model starts reasoning but never closes the tag.
-    content = re.sub(r"<think>.*$", "", content, flags=re.DOTALL)
+    content = _strip_think_blocks(content)
 
     # Remove <tool_call>...</tool_call> blocks
     content = re.sub(r"</?tool_call>\s*", "", content, flags=re.DOTALL)
@@ -393,7 +422,7 @@ def clean_response(content: str, _print: bool = True) -> str:
     # e.g. ```markdown ... ``` or ``` ... ```
     # This prevents Streamlit from rendering the whole response as a code block
     content = re.sub(r"^```(?:markdown|text)?\s*\n", "", content, flags=re.IGNORECASE)
-    content = re.sub(r"\n\s*```$", "", content)
+    content = re.sub(r"\n[ \t]*```$", "", content)
 
     # Clean up excess whitespace
     content = content.strip()
@@ -418,16 +447,16 @@ def parse_json_response(content: str) -> Optional[Dict[str, Any]]:
     if not content:
         return None
 
-    # Clean first (suppress print to avoid duplicate terminal output)
-    content = clean_response(content, _print=False)
-
-    # Try to find JSON in code blocks
-    json_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.DOTALL)
-    if json_match:
+    # Read code blocks before clean_response strips a trailing fence, but
+    # without reasoning blocks, so a draft inside them is never chosen.
+    for candidate in iter_json_code_blocks(_strip_think_blocks(str(content))):
         try:
-            return json.loads(json_match.group(1))  # json imported at module top
+            return json.loads(candidate)  # json imported at module top
         except json.JSONDecodeError:
-            pass
+            continue
+
+    # Clean (suppress print to avoid duplicate terminal output)
+    content = clean_response(content, _print=False)
 
     # Try to find raw JSON
     json_match = re.search(r'\{[^{}]*"agents"[^{}]*\}', content, re.DOTALL)
@@ -921,14 +950,7 @@ class BaseAgent:
         """
         parsed = None
         raw_content = str(content or "").strip()
-        json_candidates = [
-            match.group(1)
-            for match in re.finditer(
-                r"```(?:json)?\s*(\{.*?\})\s*```",
-                raw_content,
-                flags=re.IGNORECASE | re.DOTALL,
-            )
-        ]
+        json_candidates = list(iter_json_code_blocks(raw_content))
         if raw_content:
             json_candidates.append(raw_content)
 

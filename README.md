@@ -182,13 +182,13 @@ The detailed inventory and its boundaries are in the [Tools Reference](./docs/03
 | Interface | Bilingual Streamlit application |
 | Data processing | Python, pandas, HTTP clients, GTFS/GTFS-RT, GeoJSON, and SQLite |
 | Evaluation | pytest checks, benchmark and ablation runners, dual LLM-as-a-Judge scoring, and statistical analysis |
-| Deployment | Docker image deployed to Hugging Face Spaces through GitHub Actions |
+| Deployment | Streamlit Community Cloud for the public demo. Docker for local use |
 
 <a id="quick-start"></a>
 ## 🚀 Quick Start
 
 > [!NOTE]
-> A hosted instance runs on Hugging Face Spaces, but access may be restricted. To try LISBOA, run it locally or with Docker.
+> Open the [public LISBOA demo](https://silvestre17.github.io/LISBOA_MultiAgentSystem/) or follow the local setup below.
 
 ### Requirements
 
@@ -313,9 +313,8 @@ Dockerfile          Container image for local and hosted deployment
 | Workflow | Trigger | Purpose |
 |---|---|---|
 | [`data_pipeline.yml`](./.github/workflows/data_pipeline.yml) | Daily at 04:00 UTC (places weekly, retried the next day after a failure) and manual runs | Refreshes the VisitLisboa events and places |
-| [`sync_vector_db.yml`](./.github/workflows/sync_vector_db.yml) | After each data refresh that committed new data (also when a later scrape failed) and manual runs | Synchronizes the ChromaDB collections incrementally and publishes them as a GitHub Release asset |
+| [`sync_vector_db.yml`](./.github/workflows/sync_vector_db.yml) | After successful or failed data refreshes and on manual dispatch | Reconciles Events and Places against the last completed ChromaDB release and publishes validated updates |
 | [`sync_transport_runtime_data.yml`](./.github/workflows/sync_transport_runtime_data.yml) | Daily at 03:25 UTC, relevant pushes to `main`, and manual runs | Publishes the Carris Urban and CP runtime assets |
-| [`deploy_huggingface_space.yml`](./.github/workflows/deploy_huggingface_space.yml) | Relevant pushes to `main`, completed vector or transport syncs, and manual runs | Deploys the Streamlit app to Hugging Face Spaces |
 
 <a id="limitations-and-responsible-use"></a>
 ## ⚠️ Limitations and Responsible Use

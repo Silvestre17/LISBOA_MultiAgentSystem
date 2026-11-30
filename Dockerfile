@@ -11,6 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
     STREAMLIT_SERVER_FILE_WATCHER_TYPE=none \
     STREAMLIT_GLOBAL_DEVELOPMENT_MODE=false \
     LISBOA_RUNTIME_DATA_DIR=/tmp/lisboa_runtime \
+    LISBOA_HOSTED=true \
     VECTOR_DB_DIR=/tmp/lisboa_runtime/vector_db \
     HF_HOME=/tmp/lisboa_runtime/huggingface \
     XDG_CACHE_HOME=/tmp/lisboa_runtime/cache \

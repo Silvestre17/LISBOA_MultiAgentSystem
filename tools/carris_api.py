@@ -67,7 +67,7 @@ except ImportError:
 
 try:
     from tools.location_resolver import build_location_ambiguity_preamble, classify_coordinate_scope, get_location_display_name
-    from tools.runtime_paths import resolve_runtime_data_dir, seed_runtime_data_dir
+    from tools.runtime_paths import is_hosted_deployment, resolve_runtime_data_dir, seed_runtime_data_dir
     from tools.transport_release_assets import ensure_runtime_data_from_release
 except ModuleNotFoundError as exc:
     # Only a missing tools package (running this file from tools/) falls back;
@@ -75,7 +75,7 @@ except ModuleNotFoundError as exc:
     if exc.name != "tools":
         raise
     from location_resolver import build_location_ambiguity_preamble, classify_coordinate_scope, get_location_display_name
-    from runtime_paths import resolve_runtime_data_dir, seed_runtime_data_dir
+    from runtime_paths import is_hosted_deployment, resolve_runtime_data_dir, seed_runtime_data_dir
     from transport_release_assets import ensure_runtime_data_from_release
 
 # ==========================================================================
@@ -442,6 +442,7 @@ class CarrisGTFSManager:
     _background_refresh_lock = threading.Lock()
     _background_refresh_thread: Optional[threading.Thread] = None
     _pending_swap_lock = threading.Lock()
+    _database_prepare_lock = threading.Lock()
 
     def __init__(self, data_dir: str = CARRIS_DATA_DIR, db_path: str = CARRIS_DB_PATH):
         self.data_dir = data_dir
@@ -1007,19 +1008,55 @@ class CarrisGTFSManager:
                 os.remove(lock_path)
 
     def ensure_database(self, force_update: bool = False) -> bool:
-        """Ensures the database exists; a usable one is refreshed in the background."""
+        """Serve a usable database or prepare the initial snapshot once per process.
+
+        Args:
+            force_update: Whether to rebuild from the upstream feed immediately.
+
+        Returns:
+            Whether a usable database is available.
+        """
         self._apply_pending_database()
-        if not force_update and os.path.exists(self.db_path):
-            local_database_ready = self._database_has_stops()
-            if local_database_ready:
+        if not force_update and self._database_has_stops():
+            self._schedule_background_refresh()
+            return True
+
+        with self._database_prepare_lock:
+            if not force_update and self._database_has_stops():
                 self._schedule_background_refresh()
                 return True
+            restore_first = (
+                not force_update
+                and is_hosted_deployment()
+                and not os.path.exists(self.db_path)
+            )
+            if restore_first:
+                started = time.monotonic()
+                restored = self.restore_database_from_release()
+                logger.info("Carris cold snapshot restore: %.2f s (ready=%s)", time.monotonic() - started, restored)
+                if restored:
+                    self._schedule_background_refresh()
+                    return True
+            started = time.monotonic()
+            ready = self._prepare_database(force_update, allow_release_fallback=not restore_first)
+            logger.info("Carris GTFS preparation: %.2f s (ready=%s)", time.monotonic() - started, ready)
+            return ready
+
+    def _prepare_database(self, force_update: bool, *, allow_release_fallback: bool) -> bool:
+        """Build a snapshot under the preparation lock, using backups on failure.
+
+        Args:
+            force_update: Whether to rebuild from the upstream feed.
+            allow_release_fallback: Whether the release restore is still available
+                as a fallback in this preparation attempt.
+        """
+        if not force_update and os.path.exists(self.db_path):
             needs_update, remote_date = self.check_for_updates()
             if not needs_update:
                 if self.restore_database_from_seed():
                     logger.warning("Restored Carris repository seed database because local SQLite was empty")
                     return True
-                if self.restore_database_from_release():
+                if allow_release_fallback and self.restore_database_from_release():
                     logger.warning("Restored Carris last-known-good release backup because local SQLite was empty")
                     return True
                 return False
@@ -1043,7 +1080,7 @@ class CarrisGTFSManager:
                 if self.restore_database_from_seed():
                     logger.warning("Using Carris repository seed database after GTFS conversion failure")
                     return True
-                if self.restore_database_from_release():
+                if allow_release_fallback and self.restore_database_from_release():
                     logger.warning("Using Carris last-known-good release backup after GTFS conversion failure")
                     return True
                 return False
@@ -1059,7 +1096,7 @@ class CarrisGTFSManager:
                 if self.restore_database_from_seed():
                     logger.warning("Using Carris repository seed database due to download failure")
                     return True
-                if self.restore_database_from_release():
+                if allow_release_fallback and self.restore_database_from_release():
                     logger.warning("Using Carris last-known-good release backup due to download failure")
                     return True
                 return False

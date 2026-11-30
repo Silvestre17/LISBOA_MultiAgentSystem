@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 import zipfile
@@ -326,6 +327,8 @@ class CPGTFSManager:
     - Smart update detection using HTTP ETag/Last-Modified headers
     - Provides query methods for schedules, routes, and stops
     """
+
+    _database_prepare_lock = threading.Lock()
 
     def __init__(self, data_dir: Path = DATA_DIR):
         """
@@ -997,6 +1000,11 @@ class CPGTFSManager:
         Returns:
             True if database is ready, False otherwise.
         """
+        with self._database_prepare_lock:
+            return self._ensure_database(force_refresh)
+
+    def _ensure_database(self, force_refresh: bool) -> bool:
+        """Prepare the database while holding the process-wide preparation lock."""
         # Check if database exists
         if not force_refresh and self.db_path.exists():
             if not self.check_for_updates():

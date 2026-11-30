@@ -47,7 +47,7 @@ The server provider above is the default. **⚙️ System Settings** in the side
 | Model requirement | Tool calling; the same model serves every agent |
 | No server key | The app starts and asks the visitor to add a provider |
 | `LISBOA_ALLOW_VISITOR_LLM_SETTINGS` | `true` by default; `false` hides the settings |
-| `LISBOA_ALLOW_PRIVATE_LLM_HOSTS` | `true` locally, `false` on [hosted deployments](#streamlit-community-cloud); when `false`, base URLs that resolve to loopback, private, link-local, reserved or multicast addresses are refused, the LM Studio preset is hidden, and every request re-resolves the host, connects only to the public addresses it just checked (no DNS rebinding) and does not follow redirects |
+| `LISBOA_ALLOW_PRIVATE_LLM_HOSTS` | `false` unless set to `true` locally (for a local LM Studio), and always `false` on [hosted deployments](#streamlit-community-cloud); when `false`, base URLs must use HTTPS and may not resolve to loopback, private, link-local, reserved or multicast addresses, the LM Studio preset is hidden, and every request re-resolves the host, connects only to the public addresses it just checked (no DNS rebinding), does not follow redirects, keeps no cookies and refuses a response above 4 MB or 10 minutes |
 
 If the server key stops working, remove it from the deployment secrets so that visitors see the setup prompt instead of failed requests.
 
@@ -58,9 +58,9 @@ If the server key stops working, remove it from the deployment secrets so that v
 | `METRO_CONSUMER_KEY`, `METRO_CONSUMER_SECRET` | OAuth2 credentials from the Metro de Lisboa API Store (`EstadoServicoML` subscription) |
 | `METRO_CA_BUNDLE` | Optional custom trust bundle (PEM) |
 | `METRO_SSL_VERIFY` | Optional; `false` disables certificate verification and is meant only for local diagnosis |
-| `METRO_SSL_ALLOW_INSECURE_FALLBACK` | Optional; `true` allows one insecure retry after secure validation and dynamic chain completion both fail |
+| `METRO_SSL_ALLOW_INSECURE_FALLBACK` | Optional; `true` allows one insecure retry after secure validation and dynamic chain completion both fail; ignored on hosted deployments |
 
-Certificate verification is enabled by default. When the Metro gateway serves an incomplete certificate chain, the code builds the missing issuer chain from the live certificate's AIA metadata and retries securely, so no PEM file is needed in the repository.
+Certificate verification is enabled by default. When the Metro gateway serves an incomplete certificate chain, the code builds the missing issuer chain from the live certificate's AIA metadata (only from the CA's distribution host) and retries securely once the chain verifies for the Metro host, so no PEM file is needed in the repository.
 
 > [!CAUTION]
 > The insecure TLS fallback is **not recommended for deployed environments**. Use it only as a temporary diagnostic measure.
@@ -144,7 +144,7 @@ The container starts `scripts/hf_space_entrypoint.py`, which runs the startup pr
 
 ### Streamlit Community Cloud
 
-The public app, `https://lisboa.streamlit.app/`, runs `app.py` from `main`.
+Streamlit Community Cloud runs `app.py` from `main`. Use the [stable LISBOA link](https://silvestre17.github.io/LISBOA_MultiAgentSystem/) to share the public demo.
 
 | Item | Setting or behaviour |
 |---|---|
@@ -153,25 +153,17 @@ The public app, `https://lisboa.streamlit.app/`, runs `app.py` from `main`.
 | Secrets | The keys of [`.streamlit/secrets.example.toml`](../.streamlit/secrets.example.toml) in **App settings → Secrets**; root-level keys become environment variables. `config.py` reads them once, so reboot the app after editing them |
 | Access | Apps from public repositories start public. Otherwise use **App settings → Sharing → This app is public and searchable**, or **Share → Make this app public**. Anonymous visitors see "You do not have access to this app or it does not exist" for a private app and for a subdomain no app uses |
 | Hosted mode | `LISBOA_HOSTED="true"` in the secrets. The checkout path `/mount/src/<repo>` is also detected, but it is not a documented interface |
-| Embeddings | With `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, queries are embedded by Workers AI. Without them, semantic search is off: the startup log says so, place searches use the catalogue fallback, and the knowledge-base tool reports that it is unavailable |
-| Data | The first session of a process downloads the vector DB from the `vector-db-latest` release and builds the Carris Urban and CP databases from the operators' GTFS feeds, all into `/tmp/lisboa_runtime`; the `transport-data-latest` release is used only when a feed fails. Every `LISBOA_DATA_REFRESH_HOURS` (6), a request starts a background check: the release is requested with its ETag, a newer `vector_db.zip` is installed next to the active copy and new searches switch to it, and the old copy is closed and deleted ten minutes later. The CP GTFS feed is re-checked at the same time; Carris Urban refreshes itself |
+| Embeddings | With `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, queries are embedded by Workers AI. Without them, semantic search is off: the log says so, place searches use the catalogue fallback, and the knowledge-base tool reports that it is unavailable |
+| Data | Each tool prepares its data on first use, in `/tmp/lisboa_runtime`: semantic search downloads the vector DB from the `vector-db-latest` release and checks it against the asset's SHA-256 digest, Carris Urban restores its `transport-data-latest` snapshot before rebuilding from the GTFS feed, and CP builds from its feed, using the release only when the feed fails. Every `LISBOA_DATA_REFRESH_HOURS` (6), a request starts a background check: the release is requested with its ETag, a newer `vector_db.zip` is installed next to the active copy and new searches switch to it, and the old copy is closed and deleted ten minutes later. The CP GTFS feed is re-checked at the same time; Carris Urban refreshes itself |
 | Pushes | A push to `main` reaches the running app in almost real time: Streamlit re-imports the changed modules on the next rerun without restarting the process, so the downloaded data stay. A change to `requirements.txt` reinstalls and restarts the app. Reboot after a change to `config.py` |
-| Sleep | Apps without traffic for 12 hours sleep; the next visit starts a cold process, data download included |
+| Sleep | Apps without traffic for 12 hours sleep; the next visit starts a cold process, and each tool downloads its data on first use |
 | Limits | About 690 MB to 2.7 GB of memory (February 2024 figures, subject to change). The local embedding model needs more, which is why hosted queries use Workers AI. With `requirements.txt`, a cold start (downloads and GTFS builds included) peaked near 300 MB in a local test |
 
 Sources: Community Cloud documentation on [app dependencies](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies), [Python version](https://docs.streamlit.io/deploy/streamlit-community-cloud/manage-your-app/upgrade-python), [secrets](https://docs.streamlit.io/develop/concepts/connections/secrets-management), [sharing](https://docs.streamlit.io/deploy/streamlit-community-cloud/share-your-app) and [app management](https://docs.streamlit.io/deploy/streamlit-community-cloud/manage-your-app).
 
-On **2026-12-01** the Hugging Face PRO subscription ends and the Space stops. Community Cloud is then the only hosted instance: disable `deploy_huggingface_space.yml` and its `HF_TOKEN` repository secret; the `Dockerfile`, `.dockerignore` and `scripts/hf_space_entrypoint.py` stay only for local Docker use.
+### Retiring the Hugging Face Space
 
-### Hugging Face Spaces
-
-Until 2026-12-01. The Docker image installs `requirements_local_embeddings.txt` with CPU-only torch and embeds queries locally.
-
-`deploy_huggingface_space.yml` builds a deployment bundle with the Dockerfile, the application code, and a Space README, and uploads it to the Space `AndreSilvestre17/lisboa`:
-
-- It requires an `HF_TOKEN` secret in the GitHub repository.
-- The Space is created as a private Docker Space on the first deployment.
-- The bundle includes the pricing metadata and the VisitLisboa and Lisboa Aberta source files, but not the vector database or the transport SQLite files. The Space downloads those from GitHub Releases at startup, into writable runtime storage.
+Verify that the published stable link opens the Streamlit chat for an anonymous visitor. Then disable `deploy_huggingface_space.yml` in GitHub Actions, remove its `HF_TOKEN` repository secret, and set the legacy Space visibility to **Private**. The data workflows and GitHub releases are shared by the Streamlit app. The Docker image remains available for local use.
 
 ### IPMA Relay
 
@@ -292,9 +284,8 @@ The analysis notebook `eval/benchmark_ablation_analysis.ipynb` also exports the 
 | Workflow | Trigger | Purpose | Main Output |
 |---|---|---|---|
 | `data_pipeline.yml` | Daily at **04:00 UTC**; manual runs with `events`, `places`, or `both` | Scrape VisitLisboa events daily and places weekly (7+ days after the last successful run, so a failure is retried the next day); each dataset is committed as soon as it is scraped | JSON artifacts committed under `data_collection/webscraping/` |
-| `sync_vector_db.yml` | After each `Update Lisbon Data` run that committed new data, also when a later scrape failed; manual runs | Incremental ChromaDB sync in bounded batches | `vector_db.zip` (complete) or `vector_db_staging.zip` (in progress) on the `vector-db-latest` release |
+| `sync_vector_db.yml` | After successful or failed `Update Lisbon Data` runs and on manual dispatch | Compares current Events and Places hashes with the validated completed publication. Resumes compatible staging work or runs an incremental sync when the release is behind | `vector_db.zip` (complete) or `vector_db_staging.zip` (in progress) on the `vector-db-latest` release |
 | `sync_transport_runtime_data.yml` | Daily at **03:25 UTC**; pushes that change the transport release code; manual runs | Refresh the Carris Urban and CP runtime assets | Fixed-name ZIP files and a manifest on the `transport-data-latest` release |
-| `deploy_huggingface_space.yml` | Pushes to `main` that change the app; completed vector or transport syncs; manual runs | Deploy the app (until 2026-12-01) | Updated Hugging Face Space |
 
 Community Cloud needs no workflow: it follows `main` and picks up new release data through the background refresh.
 
@@ -336,7 +327,7 @@ The expected sequence is:
 
 1. Normal certificate verification.
 2. Automatic completion of missing issuer certificates.
-3. An optional insecure retry, only when `METRO_SSL_ALLOW_INSECURE_FALLBACK=true`.
+3. An optional insecure retry, only when `METRO_SSL_ALLOW_INSECURE_FALLBACK=true` and never on a hosted deployment.
 
 > [!WARNING]
 > If a deployed environment still fails after step 2, keep `METRO_SSL_VERIFY=true` and inspect the outbound network policy or any TLS interception.

@@ -4754,6 +4754,11 @@ _MATERIAL_SOURCE_LINKS: Dict[str, Dict[str, str]] = {
         "pt": "[*Wikipédia*](https://www.wikipedia.org)",
         "en": "[*Wikipedia*](https://www.wikipedia.org)",
     },
+    # The guide PDF has no public page to link.
+    "lisboa_card_guide": {
+        "pt": "*Guia Lisboa Card*",
+        "en": "*Lisboa Card Guide*",
+    },
 }
 
 _MATERIAL_SOURCE_ORDER = [
@@ -4766,6 +4771,7 @@ _MATERIAL_SOURCE_ORDER = [
     "cp",
     "lisboa_aberta",
     "wikipedia",
+    "lisboa_card_guide",
 ]
 
 _MATERIAL_SOURCE_LABELS = {
@@ -4778,6 +4784,7 @@ _MATERIAL_SOURCE_LABELS = {
     "cp": "CP",
     "lisboa_aberta": "Lisboa Aberta",
     "wikipedia": "Wikipedia",
+    "lisboa_card_guide": "Guia Lisboa Card/Lisboa Card Guide",
 }
 
 
@@ -4994,6 +5001,13 @@ def material_source_ids_for_response(text: str) -> List[str]:
     ):
         add("lisboa_aberta")
 
+    # A Lisboa Card guide answer names the card without being VisitLisboa
+    # place data; it keeps the places source only with a VisitLisboa link.
+    if _source_footer_has_id(source_footer, "lisboa_card_guide"):
+        add("lisboa_card_guide")
+        if "visitlisboa.com" not in lowered:
+            source_ids = [source_id for source_id in source_ids if source_id != "visitlisboa_places"]
+
     return [source_id for source_id in _MATERIAL_SOURCE_ORDER if source_id in source_ids]
 
 
@@ -5015,6 +5029,8 @@ def _source_footer_has_id(source_footer: str, source_id: str) -> bool:
         return "cp.pt" in footer
     if source_id == "lisboa_aberta":
         return "dados.cm-lisboa.pt" in footer or "lisboa aberta" in footer
+    if source_id == "lisboa_card_guide":
+        return "guia lisboa card" in footer or "lisboa card guide" in footer
     return False
 
 
@@ -10033,13 +10049,13 @@ def strip_hallucinations(text: str) -> str:
     lines = text.split("\n")
     clean_lines = []
     for line in lines:
-        if re.match(r"^(?:\s*|-\s*|\*\s*|\**|\[|\]|\*|#|>)*\s*(Introdu[cç][aã]o|Introduction)\b", line, re.IGNORECASE):
+        if re.match(r"^[\s\-*\[\]#>]*(Introdu[cç][aã]o|Introduction)\b", line, re.IGNORECASE):
             continue
-        if re.match(r"^(?:\s*|-\s*|\*\s*|\**|\[|\]|\*|#|>)*\s*(Contrainte do utilizador|Restri[cç][õo]es do utilizador|How the response meets|Acessibilidade/Tempo/Budget|Accessibility/Time/Budget)\b", line, re.IGNORECASE):
+        if re.match(r"^[\s\-*\[\]#>]*(Contrainte do utilizador|Restri[cç][õo]es do utilizador|How the response meets|Acessibilidade/Tempo/Budget|Accessibility/Time/Budget)\b", line, re.IGNORECASE):
             continue
-        if re.match(r"^(?:\s*|-\s*|\*\s*|\**|\[|\]|\*|#|>|⚠️\s*)*\s*(?:\*\*\s*)?(Observa[cç][aã]o|Observa[cç][õo]es|Observation|Nota|Note|Notes?)(?:\s*\*\*)?:?", line, re.IGNORECASE):
+        if re.match(r"^(?:[\s\-*\[\]#>]|⚠️)*(?:\*\*\s*)?(Observa[cç][aã]o|Observa[cç][õo]es|Observation|Nota|Note|Notes?)(?:\s*\*\*)?:?", line, re.IGNORECASE):
             continue
-        if re.match(r"^(?:\s*|-\s*|\*\s*|\**|\[|\]|\*|#|>|⚠️\s*)*\s*(?:\*\*\s*)?(Diga se|Se quiser|Se quiseres|Se preferir|Quer que eu|Posso ajudar|Posso detalhar|Posso filtrar|Posso trazer|Posso verificar|I can also|I can help|I can filter|I can fetch|I can bring|If you want, I can|If you['’]d like|Would you like me to|Let me know):?", line, re.IGNORECASE):
+        if re.match(r"^(?:[\s\-*\[\]#>]|⚠️)*(?:\*\*\s*)?(Diga se|Se quiser|Se quiseres|Se preferir|Quer que eu|Posso ajudar|Posso detalhar|Posso filtrar|Posso trazer|Posso verificar|I can also|I can help|I can filter|I can fetch|I can bring|If you want, I can|If you['’]d like|Would you like me to|Let me know):?", line, re.IGNORECASE):
             continue
         if re.match(r"^\s*\*\*Source\*\*:\s*VisitLisboa\s+(Places|Events)\s*$", line, re.IGNORECASE):
             continue
@@ -10047,7 +10063,7 @@ def strip_hallucinations(text: str) -> str:
             continue
         if re.match(r"^\s*🗓️\s*\[.*weather note.*\]\s*$", line, re.IGNORECASE):
             continue
-        if re.match(r"^(?:\s*|-\s*|\*\s*|\**|\[|\]|\*|#|>)*\s*(⭐\s*Rating:\s*(Sem avaliação de rating|No rating available))\s*$", line, re.IGNORECASE):
+        if re.match(r"^[\s\-*\[\]#>]*(⭐\s*Rating:\s*(Sem avaliação de rating|No rating available))\s*$", line, re.IGNORECASE):
             continue
         if "Não listado o Opposto" in line or "opposite direction" in line.lower():
             continue
@@ -21727,8 +21743,8 @@ def repair_service_lookup_heading_wrapper(text: str) -> str:
         text,
     )
     text = re.sub(
-        r"(?mis)^\s*###\s+📍\s+\*\*(?:Local encontrado|Place found)\*\*[ \t]*\n+"
-        r"(?:[ \t]*\n+)*[ \t]*[-*]\s+\*\*(?P<decor>[^\n*]{0,60})\*\*"
+        r"(?mis)^\s*###\s+📍\s+\*\*(?:Local encontrado|Place found)\*\*[ \t]*\n"
+        r"(?:[ \t]*\n)*[ \t]*[-*]\s+\*\*(?P<decor>[^\n*]{0,60})\*\*"
         r"(?P<title>[^*\n]{3,180}\s+(?:perto de|near)\s+[^*\n]{2,120})\*\*[ \t]*",
         _restore_wrapped_service_heading,
         text,
@@ -22486,7 +22502,7 @@ _NAMED_NOT_FOUND_INTRO_RE = re.compile(
     r"(?:N[aã]o encontrei um local espec[ií]fico com o nome|I could not find a specific place named)\s+\*\*(?P<name>[^*\n]{2,80})\*\*",
     re.IGNORECASE,
 )
-_LISTED_RESULT_TITLE_RE = re.compile(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]+\s*)*(?P<title>[^*\n]{2,90}?)\*\*[ \t]*$")
+_LISTED_RESULT_TITLE_RE = re.compile(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]\s*)*(?P<title>[^*\n]{2,90}?)\*\*[ \t]*$")
 
 
 def name_listed_results_in_direct_answer(text: str, language: str = "en") -> str:

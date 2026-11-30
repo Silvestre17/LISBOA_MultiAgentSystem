@@ -31,6 +31,7 @@ import math
 import os
 import re
 import threading
+import time
 import unicodedata
 import warnings
 from functools import lru_cache
@@ -2613,37 +2614,41 @@ def _event_matches_strict_theme(event: Dict[str, Any], theme_key: Optional[str])
 
 _vector_store = None
 _vector_store_lock = threading.Lock()
+_vector_store_retry_at = 0.0
+_VECTOR_STORE_RETRY_SECONDS = 60.0
 
 
 def _get_vector_store():
-    """
-    Lazily initializes the vector store connection.
+    """Open semantic search on demand and retry transient setup failures.
 
     Returns:
         KnowledgeBase: The vector store instance, or None if unavailable.
     """
-    global _vector_store
+    global _vector_store, _vector_store_retry_at
 
-    if _vector_store is False:
-        return None
     if _vector_store is not None:
         return _vector_store
 
     with _vector_store_lock:
-        if _vector_store is False:
+        if _vector_store is not None:
+            return _vector_store
+        if time.monotonic() < _vector_store_retry_at:
             return None
-        if _vector_store is None:
-            try:
-                # Import here to avoid circular imports and slow startup
-                from tools.vector_store import KnowledgeBase
+        try:
+            from agent.utils.vector_db_release import ensure_vector_db_from_release
+            from tools.vector_store import KnowledgeBase
 
-                _vector_store = KnowledgeBase()
-                logger.info("✅ Vector store initialized for semantic search")
-            except Exception as e:
-                logger.warning(f"⚠️ Vector store unavailable: {e}")
-                _vector_store = False  # Mark as unavailable
+            knowledge_base = KnowledgeBase()
+            release_status = ensure_vector_db_from_release()
+            if not release_status.ok:
+                raise RuntimeError(release_status.message)
+            _vector_store = knowledge_base
+            logger.info("Vector store ready for semantic search")
+        except Exception as exc:
+            _vector_store_retry_at = time.monotonic() + _VECTOR_STORE_RETRY_SECONDS
+            logger.warning("Vector store unavailable: %s", exc)
 
-    return _vector_store if _vector_store else None
+    return _vector_store
 
 
 # Expose initialization for external use (e.g., app startup)
@@ -7571,6 +7576,34 @@ def search_lisbon_knowledge(
     except Exception as e:
         logger.error(f"Error in search_lisbon_knowledge: {e}")
         return f"❌ Error searching knowledge base: {str(e)}"
+
+
+def search_guide_passages(query: str, max_results: int = 4) -> List[Dict[str, Any]]:
+    """Return whole Lisboa Card guide passages for a request.
+
+    ``search_lisbon_knowledge`` shows short snippets; an answer written from
+    the guide needs each passage complete.
+
+    Args:
+        query: Natural language request.
+        max_results: Number of passages to return.
+
+    Returns:
+        List[Dict[str, Any]]: ``text`` and ``page`` of each passage, best match
+        first; empty when semantic search is unavailable.
+    """
+    kb = _get_vector_store()
+    if not kb:
+        return []
+    try:
+        results = kb.search_with_scores(query=str(query or "").strip(), k=max_results, collections=[COLLECTION_PDF])
+    except Exception as exc:
+        logger.warning("Lisboa Card guide search failed: %s", exc)
+        return []
+    return [
+        {"text": " ".join(str(doc.page_content or "").split()), "page": doc.metadata.get("page")}
+        for doc, _score in results
+    ]
 
 
 # ==========================================================================

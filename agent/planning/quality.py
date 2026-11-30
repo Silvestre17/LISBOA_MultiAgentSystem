@@ -24,6 +24,7 @@ from agent.planning.brief import (
 )
 from agent.planning.evidence import EvidenceBundle, normalize_text
 from agent.planning.models import PlanDraft
+from agent.utils.json_blocks import iter_json_code_blocks
 from tools.place_coordinates import lookup_place_coordinates
 from tools.utils import haversine_distance, lisbon_now, sunrise_sunset
 
@@ -72,9 +73,9 @@ def parse_plan_draft_json(content: str) -> PlanDraft | None:
     if not content:
         return None
     text = content.strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    if fenced:
-        text = fenced.group(1)
+    fenced = next((candidate for candidate in iter_json_code_blocks(text) if candidate.startswith("{")), None)
+    if fenced is not None:
+        text = fenced
     else:
         start = text.find("{")
         end = text.rfind("}")

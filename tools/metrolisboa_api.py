@@ -37,13 +37,16 @@ import warnings
 from datetime import datetime, time as datetime_time, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any, Dict, List, Optional, cast
+from urllib.parse import urlsplit
 
 import certifi
 import requests
 import urllib3
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.x509 import DNSName
 from cryptography.x509.oid import AuthorityInformationAccessOID, ExtensionOID
+from cryptography.x509.verification import PolicyBuilder, Store, VerificationError
 from langchain_core.tools import tool
 
 try:
@@ -58,6 +61,11 @@ try:
     from tools.utils import haversine_distance
 except ImportError:
     from utils import haversine_distance
+
+try:
+    from tools.runtime_paths import is_hosted_deployment
+except ImportError:
+    from runtime_paths import is_hosted_deployment
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +94,10 @@ _METRO_INSECURE_WARNING_PATTERN = (
 )
 METRO_API_HOST = "api.metrolisboa.pt"
 METRO_API_PORT = 8243
+# The gateway's leaf is not trusted when its chain is completed, so its AIA
+# issuer URL is followed only to the distribution host of the Metro CA.
+_METRO_ISSUER_HOSTS = frozenset({"crt.sectigo.com"})
+_METRO_ISSUER_MAX_BYTES = 64 * 1024
 
 # Metro de Lisboa - Fallback (unofficial, no auth required)
 METRO_STATUS_URL = "https://app.metrolisboa.pt/status/getLinhas.php"
@@ -924,15 +936,52 @@ def _extract_ca_issuer_urls(certificate: Optional[x509.Certificate]) -> List[str
 
 
 def _download_certificate_from_url(url: str) -> Optional[x509.Certificate]:
-    """Downloads an issuer certificate from an AIA URL."""
+    """Downloads an issuer certificate from an AIA URL of the Metro CA.
+
+    Only the CA distribution host is contacted, without redirects and with a
+    size limit; the certificate is trusted only once the chain verifies.
+    """
+    if urlsplit(url).hostname not in _METRO_ISSUER_HOSTS:
+        logger.info("Skipped a Metro issuer URL outside the CA distribution host: %s", url)
+        return None
     try:
-        response = requests.get(url, timeout=REQUEST_TIMEOUT)
-        response.raise_for_status()
-    except requests.RequestException as exc:
+        with requests.get(url, timeout=REQUEST_TIMEOUT, allow_redirects=False, stream=True) as response:
+            response.raise_for_status()
+            content = response.raw.read(_METRO_ISSUER_MAX_BYTES + 1, decode_content=True)
+    except (requests.RequestException, urllib3.exceptions.HTTPError) as exc:
         logger.info("Unable to download Metro issuer certificate from %s: %s", url, exc)
         return None
+    if len(content) > _METRO_ISSUER_MAX_BYTES:
+        return None
 
-    return _load_x509_certificate_from_bytes(response.content)
+    return _load_x509_certificate_from_bytes(content)
+
+
+def _chain_reaches_trusted_root(
+    leaf_certificate: x509.Certificate, issuer_certificates: List[x509.Certificate]
+) -> bool:
+    """Checks that downloaded issuers chain the Metro leaf to a certifi root.
+
+    The leaf is read without verification and its AIA URLs are attacker
+    controlled under interception, so a downloaded certificate may only be
+    trusted when leaf plus issuers validate for the Metro host against the
+    standard roots.
+
+    Args:
+        leaf_certificate (x509.Certificate): Certificate served by the host.
+        issuer_certificates (List[x509.Certificate]): Downloaded issuers.
+
+    Returns:
+        bool: True when the chain validates for ``METRO_API_HOST``.
+    """
+    with open(certifi.where(), "rb") as file:
+        roots = x509.load_pem_x509_certificates(file.read())
+    verifier = PolicyBuilder().store(Store(roots)).build_server_verifier(DNSName(METRO_API_HOST))
+    try:
+        verifier.verify(leaf_certificate, issuer_certificates)
+    except VerificationError:
+        return False
+    return True
 
 
 def _build_runtime_metro_ca_bundle(force_refresh: bool = False) -> Optional[str]:
@@ -987,6 +1036,12 @@ def _build_runtime_metro_ca_bundle(force_refresh: bool = False) -> Optional[str]
             current_certificate = next_certificate
 
         if not issuer_certificates:
+            return None
+        if not _chain_reaches_trusted_root(leaf_certificate, issuer_certificates):
+            logger.warning(
+                "Discarded Metro issuer certificates: they do not chain %s to a trusted root",
+                METRO_API_HOST,
+            )
             return None
 
         bundle_path = os.path.join(
@@ -1043,12 +1098,18 @@ def _resolve_metro_ssl_verify() -> bool | str:
     if _METRO_SSL_VERIFY_RAW in {"1", "true", "yes"}:
         return True
     if _METRO_SSL_VERIFY_RAW in {"0", "false", "no"}:
+        if is_hosted_deployment():
+            logger.warning("Ignoring METRO_SSL_VERIFY=false: hosted deployments always verify Metro TLS")
+            return True
         return False
 
     return True
 
 
 METRO_SSL_VERIFY = _resolve_metro_ssl_verify()
+# Dynamic issuer completion is the default path only: METRO_SSL_VERIFY=true
+# means the standard trust store alone, and METRO_CA_BUNDLE replaces it.
+_METRO_CHAIN_REPAIR_ENABLED = METRO_SSL_VERIFY is True and _METRO_SSL_VERIFY_RAW not in {"1", "true", "yes"}
 
 
 def _metro_request(method: str, url: str, **kwargs) -> requests.Response:
@@ -1057,11 +1118,13 @@ def _metro_request(method: str, url: str, **kwargs) -> requests.Response:
     If certificate verification fails against the Metro host, first try to
     complete the missing issuer chain dynamically from the leaf certificate's
     AIA metadata. Only retry insecurely when the caller explicitly opted into
-    METRO_SSL_ALLOW_INSECURE_FALLBACK.
+    METRO_SSL_ALLOW_INSECURE_FALLBACK, and never on a hosted deployment.
     """
     global _metro_working_ca_bundle
     explicit_verify = "verify" in kwargs
     verify = kwargs.pop("verify", METRO_SSL_VERIFY)
+    # The requests carry the OAuth credentials: never resend them elsewhere.
+    kwargs["allow_redirects"] = False
     if not explicit_verify and verify is True and _metro_working_ca_bundle and os.path.isfile(_metro_working_ca_bundle):
         # The bundle that completed the chain last time: no failed handshake,
         # issuer download and retry on every call. Still full verification.
@@ -1082,7 +1145,7 @@ def _metro_request(method: str, url: str, **kwargs) -> requests.Response:
     try:
         return _perform_request(verify)
     except requests.exceptions.SSLError as exc:
-        if "api.metrolisboa.pt" not in url.lower():
+        if urlsplit(url).hostname != METRO_API_HOST:
             raise
 
         ssl_error = exc
@@ -1090,7 +1153,7 @@ def _metro_request(method: str, url: str, **kwargs) -> requests.Response:
         if used_remembered_bundle:
             # The remembered bundle no longer completes the chain (new certificate).
             _metro_working_ca_bundle = None
-        if verify is not False:
+        if verify is not False and _METRO_CHAIN_REPAIR_ENABLED:
             dynamic_bundle = _build_runtime_metro_ca_bundle(force_refresh=True)
             # A rebuilt bundle may reuse the remembered file's path; its content
             # is new, so it is still worth one retry.
@@ -1102,7 +1165,7 @@ def _metro_request(method: str, url: str, **kwargs) -> requests.Response:
                 except requests.exceptions.SSLError as dynamic_exc:
                     ssl_error = dynamic_exc
 
-        if verify is False or not _METRO_SSL_ALLOW_INSECURE_FALLBACK:
+        if verify is False or not _METRO_SSL_ALLOW_INSECURE_FALLBACK or is_hosted_deployment():
             raise
 
         logger.warning(

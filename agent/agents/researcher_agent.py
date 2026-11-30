@@ -26,6 +26,7 @@ from tools.visitlisboa_api import (
     _localize_event_date_filter,
     _score_specific_place_lookup_match,
     first_request_clause,
+    search_guide_passages,
 )
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, StateGraph
@@ -104,6 +105,32 @@ _STRUCTURED_QUERY_PLAN_INTENTS: frozenset[str] = frozenset({
     "knowledge_search",
     "unknown",
 })
+
+# Questions about the Lisboa Card itself or its guide are answered from the guide.
+_LISBOA_CARD_MENTION_RE = re.compile(r"(?i)\b(?:lisboa|lisbon)\s+card\b")
+# Words that name the guide, not the topic searched in it.
+_LISBOA_CARD_GUIDE_WORDS_RE = re.compile(
+    r"(?i)\b(?:o\s+que\s+diz|what\s+does|says?|guia|guide|lisboa\s+card|lisbon\s+card|sobre|about)\b"
+)
+# Plural place types followed by an area ("museus de Belém", "museums in
+# Belém"): the question lists that area's places, not one place.
+_LISBOA_CARD_GROUP_AREA_RE = re.compile(
+    r"(?i)\b(?P<group>museus|museums|monumentos|monuments|atra[cç][õo]es|attractions|locais|places|"
+    r"s[ií]tios|sights|pal[aá]cios|palaces|passeios|tours|cruzeiros|cruises)\s+"
+    r"(?:(?:que\s+h[aá]\s+)?(?:de|do|da|dos|das|em|no|na|nos|nas|in|at|of|near|around|perto\s+de|junto\s+(?:a|de))\s+)"
+    r"(?P<area>[^?!.,;]{3,60}?)\s*(?:$|[?!.,;]|\s+(?:e|and|com|with|que|are|is|have|offer|s[aã]o|t[eê]m|d[aã]o|free|gratuit\w*)\b)"
+)
+# Place categories each plural type covers (VisitLisboa category names).
+_LISBOA_CARD_GROUP_CATEGORIES = {
+    "muse": ("museum",),
+    "monument": ("monument",),
+    "palac": ("monument", "museum"),
+    "passeio": ("tour", "cruise"),
+    "tour": ("tour",),
+    "cruz": ("cruise",),
+    "cruise": ("cruise",),
+}
+_LISBOA_CARD_AREA_RADIUS_KM = 2.0
 
 # Opening of the place tool's answer when an exact named lookup finds nothing.
 _NAMED_PLACE_NOT_FOUND_RE = re.compile(
@@ -5067,7 +5094,16 @@ class ResearcherAgent(BaseAgent):
 
         return []
 
-    def _synthesize_history_answer(self, raw_history: str, subject: str, language: str) -> str:
+    def _synthesize_history_answer(
+        self,
+        raw_history: str,
+        subject: str,
+        language: str,
+        *,
+        request: Optional[str] = None,
+        heading: Optional[str] = None,
+        source_label: Optional[str] = None,
+    ) -> str:
         """Write a short history answer from the retrieved text only, citing every source used.
 
         The history tool returns encyclopaedia and web passages; pasting their
@@ -5079,16 +5115,21 @@ class ResearcherAgent(BaseAgent):
             raw_history: Output of the history/culture tool.
             subject: The history subject extracted from the request.
             language: Output language (``pt`` or ``en``).
+            request: What the answer must address; defaults to ``subject``.
+            heading: Answer title; defaults to the historical-context title.
+            source_label: Name of a source without a link, such as the
+                Lisboa Card guide; when set, links in the text are not cited.
 
         Returns:
             The complete answer with title, direct answer, key facts, and
-            source footer, or ``""`` when there is no usable text or the call fails.
+            source footer, or ``""`` when there is no usable text, the text
+            does not answer the request, or the call fails.
         """
         text = str(raw_history or "").strip()
         if len(text) < 200 or text.startswith(("❌", "Error:")):
             return ""
-        sources: List[Tuple[str, str]] = []
-        for label, url in re.findall(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)", text):
+        sources: List[Tuple[str, str]] = [(source_label, "")] if source_label else []
+        for label, url in [] if source_label else re.findall(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)", text):
             host = re.sub(r"^www\.", "", re.sub(r"^https?://", "", url).split("/")[0])
             # Video and social pages are not citable history sources.
             if re.search(r"(?:youtube|youtu\.be|facebook|instagram|tiktok|pinterest|reddit|x\.com|twitter)", host):
@@ -5109,10 +5150,14 @@ class ResearcherAgent(BaseAgent):
             "state. Ignore page menus, tables of contents, and navigation text. Exact format:\n"
             "ANSWER: <two or three sentences that answer the request directly>\n"
             "- <key fact 1>\n- <key fact 2>\n- <key fact 3> (up to 5 facts, complete sentences)"
+        ) + (
+            "\nSe as fontes não responderem ao pedido, escreve apenas: RESPOSTA: SEM_RESPOSTA"
+            if is_pt
+            else "\nIf the sources do not answer the request, write only: ANSWER: NO_ANSWER"
         )
         messages = [
             SystemMessage(content=instruction),
-            HumanMessage(content=f"{'Pedido' if is_pt else 'Request'}: {subject}\n\n{'Fontes' if is_pt else 'Sources'}:\n{text[:6000]}"),
+            HumanMessage(content=f"{'Pedido' if is_pt else 'Request'}: {request or subject}\n\n{'Fontes' if is_pt else 'Sources'}:\n{text[:6000]}"),
         ]
         try:
             reply = str(getattr(self._safe_llm_invoke(self.llm, messages, retries=1), "content", "") or "").strip()
@@ -5121,17 +5166,52 @@ class ResearcherAgent(BaseAgent):
             return ""
         answer = re.search(r"(?im)^\s*(?:RESPOSTA|ANSWER)\s*:\s*(?P<answer>.+)$", reply)
         facts = [line.strip() for line in reply.splitlines() if re.match(r"^\s*-\s+\S", line)]
-        if not answer or not facts:
+        if not answer or not facts or re.search(r"\b(?:SEM_RESPOSTA|NO_ANSWER)\b", answer.group("answer")):
             return ""
         timestamp = datetime.now().strftime("%H:%M")
-        heading = f"### 📚 **Contexto histórico: {subject}**" if is_pt else f"### 📚 **Historical Context: {subject}**"
+        if heading is None:
+            heading = f"### 📚 **Contexto histórico: {subject}**" if is_pt else f"### 📚 **Historical Context: {subject}**"
         label = "Resposta direta" if is_pt else "Direct answer"
         footer_label, updated_label = ("Fonte", "Atualizado") if is_pt else ("Source", "Updated")
-        links = " | ".join(f"[*{name}*]({url})" for name, url in sources[:3])
+        links = " | ".join(f"[*{name}*]({url})" if url else f"*{name}*" for name, url in sources[:3])
         return (
             f"{heading}\n\n✅ **{label}:** {answer.group('answer').strip()}\n\n---\n\n"
             + "\n".join(facts[:5])
             + f"\n\n📌 **{footer_label}:** {links} | **{updated_label}:** {timestamp}"
+        )
+
+    def _answer_from_card_guide(self, query: str, request: str, language: str, heading: Optional[str]) -> str:
+        """Answer from the Lisboa Card guide's own passages.
+
+        The guide is written in English and Spanish, so the answer is
+        synthesized in the user's language instead of quoting the passages.
+
+        Args:
+            query: Text searched in the guide.
+            request: The user's request, which the answer must address.
+            language: Output language (``pt`` or ``en``).
+            heading: Answer title; ``None`` uses the historical-context title.
+
+        Returns:
+            The answer with the guide as its source or, when the guide cannot
+            be read or does not answer the request, a short limitation
+            instead of unrelated results.
+        """
+        self._record_tool_call("search_lisbon_knowledge", {"query": query, "collections": "guide"})
+        passages = search_guide_passages(query, max_results=4)
+        text = "\n\n".join(f"[p. {passage['page']}] {passage['text']}" for passage in passages)
+        label = "Guia Lisboa Card" if language == "pt" else "Lisboa Card Guide"
+        answer = self._synthesize_history_answer(
+            text, query, language, request=request, heading=heading, source_label=label
+        )
+        if answer:
+            return answer
+        return (
+            "### 🎫 **Lisboa Card**\n\n⚠️ Não consegui obter esta informação do Guia Lisboa Card. "
+            "Confirma as condições atuais do cartão antes de o comprar."
+            if language == "pt"
+            else "### 🎫 **Lisboa Card**\n\n⚠️ I could not get this information from the Lisboa Card guide. "
+            "Confirm the card's current conditions before buying it."
         )
 
     @staticmethod
@@ -6892,9 +6972,9 @@ class ResearcherAgent(BaseAgent):
         if not (asks_where or asks_hours):
             return response
         # Only a single-place answer: "which museums are open on Sundays" is a list.
-        if len(re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]+\s*)*[^*\n]{2,80}\*\*\s*$", response or "")) != 1:
+        if len(re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]\s*)*[^*\n]{2,80}\*\*\s*$", response or "")) != 1:
             return response
-        card = re.search(r"(?ms)^[-*]\s+\*\*(?:[^\w\s*]+\s*)*(?P<name>[^*\n]{2,80}?)\*\*\s*\n(?P<body>(?:\s{2,}[-*][^\n]*\n?)+)", response or "")
+        card = re.search(r"(?ms)^[-*]\s+\*\*(?:[^\w\s*]\s*)*(?P<name>[^*\n]{2,80}?)\*\*\s*\n(?P<body>(?:\s{2,}[-*][^\n]*\n?)+)", response or "")
         direct = re.search(r"(?m)^✅\s+\*\*(?:Resposta direta|Direct answer):\*\*[^\n]*$", response or "")
         if not card:
             return response
@@ -7053,7 +7133,7 @@ class ResearcherAgent(BaseAgent):
                 body = response[heading.end():].lstrip()
                 names = [
                     match.strip()
-                    for match in re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]+\s*)*([^*\n]{2,80}?)\*\*\s*$", body)
+                    for match in re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]\s*)*([^*\n]{2,80}?)\*\*\s*$", body)
                 ][:3]
                 if names and not re.search(r"(?:Resposta direta|Direct answer):", body):
                     is_pt = language == "pt"
@@ -7076,7 +7156,7 @@ class ResearcherAgent(BaseAgent):
         area = area[:1].upper() + area[1:]
         titles = [
             match.strip()
-            for match in re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]+\s*)*([^*\n]{2,80}?)\*\*\s*$", response)
+            for match in re.findall(r"(?m)^[-*]\s+\*\*(?:[^\w\s*]\s*)*([^*\n]{2,80}?)\*\*\s*$", response)
         ][:3]
         is_pt = language == "pt"
         title = f"### 🏛️ **Principais atrações em {area}**" if is_pt else f"### 🏛️ **Top attractions in {area}**"
@@ -7147,7 +7227,7 @@ class ResearcherAgent(BaseAgent):
                 return retry, True
         # When an offered card is that place after all, the catalogue answer
         # (hours, tickets) is the better one.
-        offered = re.findall(r"(?m)^\s*[-*]\s+\*\*(?:[^\w\s*]+\s*)*(?P<title>[^*\n]{2,90}?)\*\*\s*$", response or "")
+        offered = re.findall(r"(?m)^\s*[-*]\s+\*\*(?:[^\w\s*]\s*)*(?P<title>[^*\n]{2,90}?)\*\*\s*$", response or "")
         if any(wikipedia_title_matches(card["title"], title) for title in offered):
             return "", False
         is_pt = language == "pt"
@@ -9149,9 +9229,15 @@ class ResearcherAgent(BaseAgent):
             tok for tok in re.split(r"\s+", subject)
             if len(tok) >= 3 and not generic_only.match(tok)
         ]
-        if not meaningful_tokens:
-            return False
-        return True
+        # A subject made only of card features ("public transport", "72 horas")
+        # is a question about the card itself, answered from the guide.
+        card_feature = re.compile(
+            r"^(?:p[uú]blic[oa]?s?|transportes?|transport|metro|autocarros?|bus(?:es)?|el[eé]tricos?|trams?|"
+            r"comboios?|trains?|validade|validity|pre[cç]os?|prices?|cost|horas|hours|\d+h?|vers[aã]o|vers[oõ]es|versions?|"
+            r"crian[cç]as|children|kids|todos|todas|all)$",
+            re.IGNORECASE,
+        )
+        return any(not card_feature.match(tok.strip("?!.,;")) for tok in meaningful_tokens)
 
     @classmethod
     def _extract_lisboa_card_subject(cls, user_message: str) -> str:
@@ -9303,6 +9389,96 @@ class ResearcherAgent(BaseAgent):
         candidates.sort(key=lambda item: (-item[0], item[1]))
         return [place for _, _, place in candidates[:max_results]]
 
+    def _lisboa_card_area_answer(self, user_message: str, places: List[Dict[str, Any]], language: str) -> str:
+        """List an area's places of one type that have a Lisboa Card benefit.
+
+        Args:
+            user_message: Request such as "descontos do Lisboa Card nos museus de Belém".
+            places: VisitLisboa places.
+            language: Output language (``pt`` or ``en``).
+
+        Returns:
+            The listing, or ``""`` when the request does not name a place type
+            and an area, or the area cannot be located.
+        """
+        from tools.location_resolver import geocode_location_name
+        from tools.place_coordinates import lookup_place_coordinates
+        from tools.utils import haversine_distance
+
+        match = _LISBOA_CARD_GROUP_AREA_RE.search(user_message)
+        if not match:
+            return ""
+        group, area = match.group("group"), match.group("area").strip()
+        folded_group = _normalize_researcher_intent_text(group)
+        categories = next(
+            (values for key, values in _LISBOA_CARD_GROUP_CATEGORIES.items() if folded_group.startswith(key)),
+            (),
+        )
+        anchor = max(places, key=lambda place: _score_specific_place_lookup_match(place, area), default=None)
+        center = None
+        if anchor and _score_specific_place_lookup_match(anchor, area) >= 140:
+            center = lookup_place_coordinates(anchor.get("url"))
+        if center is None:
+            geocoded = geocode_location_name(area)
+            if not geocoded:
+                return ""
+            center = (float(geocoded["lat"]), float(geocoded["lon"]))
+
+        found: List[Tuple[float, Dict[str, Any]]] = []
+        for place in places:
+            benefit = str(place.get("lisboa_card_benefit") or place.get("lisboa_card_discount") or "").strip()
+            category = _normalize_researcher_intent_text(str(place.get("category") or ""))
+            coordinates = lookup_place_coordinates(place.get("url"))
+            if not benefit or not coordinates or (categories and not any(c in category for c in categories)):
+                continue
+            distance = haversine_distance(*center, *coordinates)
+            if distance <= _LISBOA_CARD_AREA_RADIUS_KM:
+                found.append((distance, place))
+        found.sort(key=lambda item: item[0])
+
+        is_pt = language == "pt"
+        lines = [f"### 🎫 **Lisboa Card: {group.lower()} {'em' if is_pt else 'in'} {area}**", ""]
+        if not found:
+            lines.append(
+                f"⚠️ Não encontrei {group.lower()} perto de **{area}** com benefício Lisboa Card confirmado nos dados VisitLisboa."
+                if is_pt
+                else f"⚠️ I found no {group.lower()} near **{area}** with a confirmed Lisboa Card benefit in the VisitLisboa data."
+            )
+        else:
+            kinds = [self._classify_lisboa_card_benefit(str(place.get("lisboa_card_benefit") or place.get("lisboa_card_discount"))) for _, place in found]
+            free, discounted = kinds.count("free"), kinds.count("discount")
+            shown = len(found) > MAX_USER_FACING_RESULTS
+            lines.append(
+                f"✅ **Resposta direta:** {len(found)} {group.lower()} perto de **{area}** têm benefício Lisboa Card: "
+                f"**{free}** com entrada gratuita e **{discounted}** com desconto."
+                + (f" Mostro os {MAX_USER_FACING_RESULTS} mais próximos." if shown else "")
+                if is_pt
+                else f"✅ **Direct answer:** {len(found)} {group.lower()} near **{area}** have a Lisboa Card benefit: "
+                f"**{free}** with free entry and **{discounted}** with a discount."
+                + (f" Showing the {MAX_USER_FACING_RESULTS} closest." if shown else "")
+            )
+            lines.extend(["", "---", ""])
+            for distance, place in found[:MAX_USER_FACING_RESULTS]:
+                benefit = self._localize_lisboa_card_benefit(
+                    str(place.get("lisboa_card_benefit") or place.get("lisboa_card_discount")), language
+                )
+                lines.append(f"- **🏛️ {str(place.get('title') or '').strip()}**")
+                lines.append(f"    - 🎫 **Lisboa Card:** {benefit}")
+                address = str(place.get("location") or place.get("address") or "").strip()
+                if address:
+                    lines.append(f"    - 📍 **{'Morada' if is_pt else 'Address'}:** {address}")
+                distance_text = f"{distance:.1f}".replace(".", ",") if is_pt else f"{distance:.1f}"
+                lines.append(f"    - 📏 **{'Distância' if is_pt else 'Distance'}:** {distance_text} km")
+                if place.get("url"):
+                    lines.append(f"    - 🔗 **{'Mais detalhes' if is_pt else 'More details'}:** [VisitLisboa]({place['url']})")
+        note = (
+            "ℹ️ **Nota:** confirma sempre a condição atual antes de comprar o bilhete."
+            if is_pt
+            else "ℹ️ **Note:** always confirm the current condition before buying the ticket."
+        )
+        lines.extend(["", note, "", self._build_places_source_line("", language)])
+        return "\n".join(lines)
+
     def _run_lisboa_card_lookup(self, user_message: str, language: str) -> str:
         """Answer Lisboa Card benefit questions from VisitLisboa place data, never event search."""
         knowledge_tool = self._get_tool_by_name("search_lisbon_knowledge")
@@ -9315,6 +9491,9 @@ class ResearcherAgent(BaseAgent):
 
         subject = self._extract_lisboa_card_subject(user_message)
         places = _load_places_json()
+        area_answer = self._lisboa_card_area_answer(user_message, places, language)
+        if area_answer:
+            return area_answer
         best_place: Optional[Dict[str, Any]] = None
         best_score = 0.0
         for place in places:
@@ -9884,6 +10063,36 @@ class ResearcherAgent(BaseAgent):
                 language=language,
             ))
 
+        if not is_greeting and _LISBOA_CARD_MENTION_RE.search(user_message):
+            if verbose:
+                print("      [RESEARCHER] Answering from the Lisboa Card guide...")
+
+            # A question about a topic in the guide searches the topic; a
+            # question about the card itself searches the whole request.
+            about = re.search(r"(?i)\b(?:sobre|about)\s+(?:(?:a|o|as|os|the)\s+)?(?P<topic>.+)", user_message)
+            topic = about.group("topic") if about else _LISBOA_CARD_GUIDE_WORDS_RE.sub(" ", user_message)
+            topic = re.sub(r"\s+", " ", topic).strip(" ?!.,")
+            asks_guide_topic = bool(re.search(r"(?i)\b(?:guia|guide)\b", user_message)) and len(topic) >= 12
+            if not asks_guide_topic:
+                heading: Optional[str] = "### 🎫 **Lisboa Card**"
+            elif self._is_history_culture_query(user_message):
+                # The formatter titles history answers itself.
+                heading = None
+            else:
+                heading = "### 📚 **Guia Lisboa Card**" if language == "pt" else "### 📚 **Lisboa Card Guide**"
+            response = self._answer_from_card_guide(
+                topic if asks_guide_topic else user_message,
+                user_message,
+                language,
+                heading,
+            )
+            return self._remember_deterministic_response_for_retry(user_message, finalize_worker_response(
+                response,
+                agent_name="researcher",
+                user_query=user_message,
+                language=language,
+            ))
+
         if not is_greeting and self._is_indoor_alternative_query(user_message):
             if verbose:
                 print("      [RESEARCHER] Using deterministic indoor alternative lookup...")
@@ -9912,58 +10121,6 @@ class ResearcherAgent(BaseAgent):
         if not is_greeting and self._is_history_culture_query(user_message):
             if verbose:
                 print("      [RESEARCHER] Using deterministic history/culture lookup...")
-
-            knowledge_tool = self._get_tool_by_name("search_lisbon_knowledge")
-            if knowledge_tool:
-                subject = self._extract_history_culture_subject(user_message) or user_message
-                raw_knowledge = str(
-                    self._invoke_tool(
-                        knowledge_tool,
-                        {"query": subject, "max_results": 5},
-                        tool_name="search_lisbon_knowledge",
-                    )
-                ).strip()
-                raw_knowledge = re.sub(
-                    r"\n?📅\s+\*\*Related Events:\*\*.*",
-                    "",
-                    raw_knowledge,
-                    flags=re.DOTALL,
-                ).strip()
-                raw_knowledge = re.sub(
-                    r"\n?🏛️\s+\*\*Related Places:\*\*.*",
-                    "",
-                    raw_knowledge,
-                    flags=re.DOTALL,
-                ).strip()
-                prose_lines = [
-                    line.strip() for line in raw_knowledge.splitlines()
-                    if len(line.strip()) > 60
-                    and not re.search(
-                        r"Guia\s+Lxcard|p\.\d{1,3}\s+—|Lisboa\s+Knowledge\s+Search|"
-                        r"Guide\s*/\s*PDF\s+Knowledge|🔍\s+\*\*Lisbon\s+Knowledge\s+Search",
-                        line.strip(),
-                        flags=re.IGNORECASE,
-                    )
-                ]
-                has_prose_content = len(prose_lines) >= 1
-                compact_knowledge = self._compact_history_result(raw_knowledge, language, subject)
-                if compact_knowledge and has_prose_content:
-                    timestamp = datetime.now().strftime("%H:%M")
-                    heading = f"### 📚 Contexto histórico: {subject}" if language == "pt" else f"### 📚 Historical Context: {subject}"
-                    source = (
-                        f"📌 **Fonte:** *Guia Lisboa Card* | **Atualizado:** {timestamp}"
-                        if language == "pt"
-                        else f"📌 **Source:** *Lisboa Card Guide* | **Updated:** {timestamp}"
-                    )
-                    return self._remember_deterministic_response_for_retry(
-                        user_message,
-                        finalize_worker_response(
-                            f"{heading}\n\n{compact_knowledge}\n\n{source}",
-                            agent_name="researcher",
-                            user_query=user_message,
-                            language=language,
-                        ),
-                    )
 
             subject = self._extract_history_culture_subject(user_message) or user_message
             history_tool = self._get_tool_by_name("search_history_culture")

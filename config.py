@@ -201,12 +201,9 @@ class Config:
     # class, files or traces. The server provider above remains the default.
     ALLOW_VISITOR_LLM_SETTINGS = _env_bool("LISBOA_ALLOW_VISITOR_LLM_SETTINGS", True)
 
-    # Whether a visitor base URL may resolve to a loopback, private, link-local,
-    # reserved or multicast address (local servers such as LM Studio). Off by
-    # default on hosted deployments, so visitors cannot make the server call
-    # its own internal network; there, every visitor request is also re-checked
-    # at connection time and redirects are not followed (agent/llm_factory.py).
-    ALLOW_PRIVATE_LLM_HOSTS = _env_bool("LISBOA_ALLOW_PRIVATE_LLM_HOSTS", not IS_HOSTED)
+    # Private endpoints, including local LM Studio, require explicit opt-in
+    # and are unavailable on a recognised hosted deployment.
+    ALLOW_PRIVATE_LLM_HOSTS = not IS_HOSTED and _env_bool("LISBOA_ALLOW_PRIVATE_LLM_HOSTS", False)
 
     # =========================================================================
     # API KEYS (Environment Variables)

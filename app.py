@@ -62,7 +62,6 @@ sys.path.insert(0, ".")
 
 from agent.llm_factory import LLMConnection, LLMFactory
 from agent.utils.model_connection_probe import check_tool_calling
-from agent.utils.startup_resources import run_startup_preload as _run_startup_preload_impl
 from agent.utils.startup_resources import schedule_runtime_data_refresh
 from config import Config
 
@@ -158,6 +157,7 @@ TRANSLATIONS = {
         "llm_check_ok": "Connected to {model}. Your next messages use this model.",
         "llm_default_restored": "Back to the LISBOA default model.",
         "llm_error_invalid_base_url": "Enter a valid base URL that starts with https:// or http://.",
+        "llm_error_https_required": "Use the provider's HTTPS URL. HTTP is available only with local development enabled.",
         "llm_error_missing_model": "Enter the model name.",
         "llm_error_private_host": "This address is not allowed on the hosted app. Use the provider's public URL.",
         "llm_error_auth": "The provider rejected the API key. Check the key and try again.",
@@ -342,6 +342,7 @@ TRANSLATIONS = {
         "llm_check_ok": "Ligado a {model}. As próximas mensagens usam este modelo.",
         "llm_default_restored": "Voltou ao modelo predefinido do LISBOA.",
         "llm_error_invalid_base_url": "Indique um URL base válido, começado por https:// ou http://.",
+        "llm_error_https_required": "Use o URL HTTPS do fornecedor. HTTP só está disponível em desenvolvimento local.",
         "llm_error_missing_model": "Indique o nome do modelo.",
         "llm_error_private_host": "Este endereço não é permitido na aplicação alojada. Use o URL público do fornecedor.",
         "llm_error_auth": "O fornecedor recusou a chave de API. Verifique a chave e tente novamente.",
@@ -1460,10 +1461,6 @@ def init_system_state():
         "language": "pt",
         "initialized": False,
         "current_page": "chat",
-        "startup_resources_attempted": False,
-        "startup_resources_ok": None,
-        "startup_resources_status": {},
-        "transport_db_status": None,
         "startup_auto_init_attempted_key": None,
         "startup_auto_init_error": None,
         "startup_auto_init_in_progress": False,
@@ -1545,83 +1542,11 @@ def render_language_selector(request_locked: bool) -> None:
         )
 
 
-def _localized_kb_status(kb_ok: bool, language: str) -> str:
-    """Return a localized knowledge-base readiness message."""
-    if kb_ok:
-        return "Base de conhecimento pronta." if language == "pt" else "Knowledge base ready."
-    return (
-        "Não foi possível carregar a base de conhecimento."
-        if language == "pt"
-        else "Could not load the knowledge base."
-    )
-
-
-def _localize_startup_status(status: Dict[str, Any], language: str) -> Dict[str, Any]:
-    """Copy shared startup status and localize session-facing messages."""
-    localized_status = dict(status)
-    localized_status["kb_status"] = _localized_kb_status(
-        bool(localized_status.get("kb_ok", False)),
-        language,
-    )
-    return localized_status
-
-
-@st.cache_resource(show_spinner=False)
-def _load_shared_startup_resources() -> Dict[str, Any]:
-    """Load shared runtime resources once per Streamlit server process.
-
-    This intentionally caches only process-wide resources such as the vector
-    store embeddings and generated transport databases: on a fresh hosted
-    container it downloads the vector DB and transport release assets into the
-    writable runtime directory. Hosted deployments then refresh that data in
-    the background (``schedule_runtime_data_refresh``). The conversational
-    assistant remains in ``st.session_state`` because it is user/session scoped.
-    """
-    return _run_startup_preload_impl(language="en")
-
-
-def _run_startup_preload(language: str = "pt") -> Dict[str, Any]:
-    """Return one-time shared resource status localized for the active session."""
-    return _localize_startup_status(_load_shared_startup_resources(), language)
-
-
-def ensure_startup_resources(
-    show_spinner: bool = True,
-    force_retry: bool = False,
-) -> Tuple[bool, Dict[str, Any]]:
-    """Ensure one-time shared resources are loaded during app startup."""
-    attempted = bool(st.session_state.get("startup_resources_attempted", False))
-    cached_ok = st.session_state.get("startup_resources_ok")
-    cached_status = st.session_state.get("startup_resources_status") or {}
-    language = st.session_state.get("language", "pt")
-
-    if attempted and cached_ok is not None and not force_retry:
-        return bool(cached_ok), _localize_startup_status(cached_status, language)
-
-    spinner_text = (
-        "🚀 A preparar conhecimento e dados de mobilidade..."
-        if language == "pt"
-        else "🚀 Preparing knowledge base and mobility data..."
-    )
-
-    def _load() -> Tuple[bool, Dict[str, Any]]:
-        if force_retry:
-            _load_shared_startup_resources.clear()
-        preload_status = _run_startup_preload(language)
-        st.session_state.startup_resources_attempted = True
-        st.session_state.startup_resources_ok = preload_status.get("ok")
-        st.session_state.startup_resources_status = preload_status
-        st.session_state.transport_db_status = preload_status.get("transport_status")
-        return bool(preload_status.get("ok")), preload_status
-
-    if show_spinner:
-        with st.spinner(spinner_text):
-            return _load()
-    return _load()
-
-
 def initialize_assistant(show_spinner: bool = True) -> Tuple[bool, Optional[str]]:
     """Build the session assistant with the model this session should use.
+
+    The tools prepare their own data when called. Optional domain readiness
+    must not block other agents from serving the session.
 
     Args:
         show_spinner: Whether to show a spinner while the agents are built.
@@ -1636,31 +1561,6 @@ def initialize_assistant(show_spinner: bool = True) -> Tuple[bool, Optional[str]
 
     try:
         from agent.graph import MultiAgentAssistant
-
-        startup_ok, startup_status = ensure_startup_resources(
-            show_spinner=False,
-            force_retry=bool(st.session_state.get("startup_resources_attempted"))
-            and not bool(st.session_state.get("startup_resources_ok")),
-        )
-        transport_status = str(
-            startup_status.get("transport_status")
-            or st.session_state.get("transport_db_status")
-            or ""
-        )
-        st.session_state.transport_db_status = transport_status
-
-        if not startup_gate_allows_requests(
-            startup_ok,
-            startup_status,
-        ):
-            st.session_state.initialized = False
-            return (
-                False,
-                build_startup_gate_message(
-                    startup_status,
-                    language=lang,
-                ),
-            )
 
         init_message = (
             "🤖️ A iniciar o assistente..."
@@ -2063,6 +1963,16 @@ def render_assistant_markdown(text: str) -> str:
     return final_text
 
 
+# A Markdown image makes the visitor's browser load its URL as soon as the answer
+# renders, so text injected through web search could send data elsewhere. LISBOA
+# answers use no images: a well-formed one keeps only its alt text and any other
+# "![" is escaped, so Markdown never builds an image. Links still need a click.
+_MARKDOWN_IMAGE_RE = re.compile(
+    r"!\[([^\[\]\n]{0,300})\]"
+    r"(?:\([^()\[\]\s]{0,2000}(?:[ \t]+\"[^\"\n]{0,300}\")?\)|\[[^\[\]\n]{0,300}\])"
+)
+
+
 def normalize_streamlit_chat_markdown(text: str) -> str:
     """Convert LISBOA card indentation into Markdown Streamlit renders as lists.
 
@@ -2080,6 +1990,7 @@ def normalize_streamlit_chat_markdown(text: str) -> str:
     """
     if not text:
         return text or ""
+    text = _MARKDOWN_IMAGE_RE.sub(r"\1", text).replace("![", "!\\[")
 
     from agent.utils.response_formatter import (
         ensure_transport_time_route_paragraph_breaks,
@@ -2178,20 +2089,6 @@ def count_user_interactions(messages: list[dict[str, Any]]) -> int:
     )
 
 
-def startup_gate_allows_requests(
-    startup_ok: bool,
-    startup_status: Dict[str, Any],
-) -> bool:
-    """Return whether the startup readiness gate is open for new user requests."""
-    if not startup_ok or not bool(startup_status.get("ok", False)):
-        return False
-    if not bool(startup_status.get("transport_ok", False)):
-        return False
-    if not bool(startup_status.get("kb_ok", False)):
-        return False
-    return True
-
-
 def should_attempt_startup_auto_initialization(
     *,
     llm_ready: bool,
@@ -2263,28 +2160,6 @@ def attempt_startup_auto_initialization() -> bool:
 
     st.rerun()
     return True
-
-
-def build_startup_gate_message(
-    startup_status: Dict[str, Any],
-    *,
-    language: str,
-) -> str:
-    """Build a concise readiness message listing the startup checks that failed."""
-    if language == "pt":
-        lines = ["As verificações de arranque ainda não estão completas."]
-    else:
-        lines = ["Startup checks are incomplete."]
-
-    transport_status = str(startup_status.get("transport_status") or "").strip()
-    if not bool(startup_status.get("transport_ok", False)) and transport_status:
-        lines.append(transport_status)
-
-    kb_status = str(startup_status.get("kb_status") or "").strip()
-    if not bool(startup_status.get("kb_ok", False)) and kb_status:
-        lines.append(kb_status)
-
-    return "\n\n".join(lines)
 
 
 def select_new_request(
@@ -3557,7 +3432,8 @@ def main():
         startup_initializing=st.session_state.get("startup_auto_init_in_progress", False),
     )
 
-    if in_text := st.chat_input(t("chat_placeholder"), disabled=request_locked):
+    # A question is short; the cap stops pasted documents from reaching every agent call.
+    if in_text := st.chat_input(t("chat_placeholder"), max_chars=2000, disabled=request_locked):
         queue_pending_request(in_text)
         st.rerun()
 
@@ -3647,6 +3523,7 @@ def main():
             st.error(auto_init_error)
         else:
             st.info(t("llm_ready_prompt"))
+
 
 if __name__ == "__main__":
     main()

@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agent.planning.evidence import normalize_text
+from agent.utils.json_blocks import iter_json_code_blocks
 
 
 BRIEF_CONTEXT_PREFIX = "PLAN_BRIEF_JSON:"
@@ -401,9 +402,9 @@ def parse_plan_brief(content: str) -> Optional[PlanBrief]:
         PlanBrief, or ``None`` when no JSON object can be read.
     """
     text = str(content or "").strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-    if fenced:
-        text = fenced.group(1)
+    fenced = next((candidate for candidate in iter_json_code_blocks(text) if candidate.startswith("{")), None)
+    if fenced is not None:
+        text = fenced
     else:
         start, end = text.find("{"), text.rfind("}")
         if start < 0 or end <= start:

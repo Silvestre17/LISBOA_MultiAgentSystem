@@ -86,7 +86,7 @@ jobs:
   sync-vector-db:
     # A failed pipeline run may still have committed one dataset (Events before a
     # failed Places scrape), so failures are synced too; the change check below
-    # skips the work when nothing was committed.
+    # reconciles the datasets with the last completed publication.
     if: ${{ github.event_name == 'workflow_dispatch' || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
 
     runs-on: ubuntu-latest
@@ -94,50 +94,113 @@ jobs:
 
     steps:
       # =====================================================================
-      # Free Disk Space (Required for ML dependencies ~15GB freed)
-      # =====================================================================
-
-      - name: Free Disk Space
-        run: |
-          echo "📊 Disk space before cleanup:"
-          df -h /
-
-          # Remove unnecessary large packages (saves ~15GB)
-          sudo rm -rf /usr/share/dotnet              # ~6GB
-          sudo rm -rf /usr/local/lib/android         # ~6GB
-          sudo rm -rf /opt/ghc                       # ~2GB
-          sudo rm -rf /opt/hostedtoolcache/CodeQL    # ~1GB
-          sudo rm -rf /usr/share/swift               # ~1GB
-          sudo rm -rf /usr/local/share/powershell    # ~500MB
-          sudo rm -rf /usr/local/.ghcup              # ~500MB
-
-          # Clean apt cache
-          sudo apt-get clean
-
-          echo "📊 Disk space after cleanup:"
-          df -h /
-
-      # =====================================================================
       # Setup
       # =====================================================================
 
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
-          # Fetch all history for proper git operations
-          fetch-depth: 0
           lfs: true
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
+      - name: Check if JSON files changed
+        id: check-changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/lisboa_vector_db_release
+          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VECTOR_DB_RELEASE_TAG" > /tmp/lisboa_vector_db_release/release.json; then
+            echo '{}' > /tmp/lisboa_vector_db_release/release.json
+          fi
+          for manifest in "$VECTOR_DB_MANIFEST_ASSET" "$VECTOR_DB_STAGING_MANIFEST_ASSET"; do
+            gh release download "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$manifest" --dir /tmp/lisboa_vector_db_release --clobber || true
+          done
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          manifest_dir = Path("/tmp/lisboa_vector_db_release")
+          def read_json(path):
+              try:
+                  payload = json.loads(path.read_text(encoding="utf-8"))
+                  return payload if isinstance(payload, dict) else {}
+              except (OSError, ValueError):
+                  return {}
+
+          release = read_json(manifest_dir / "release.json")
+          assets = {asset["name"]: asset for asset in release.get("assets", [])}
+          completed = read_json(manifest_dir / os.environ["VECTOR_DB_MANIFEST_ASSET"])
+          staging = read_json(manifest_dir / os.environ["VECTOR_DB_STAGING_MANIFEST_ASSET"])
+          completed_asset = assets.get(os.environ["VECTOR_DB_RELEASE_ASSET"], {})
+          staging_asset = assets.get(os.environ["VECTOR_DB_STAGING_ASSET"], {})
+          current_hashes = {
+              name: hashlib.sha256((Path("data_collection/webscraping") / f"{name}.json").read_bytes()).hexdigest()
+              for name in ("events", "places")
+          }
+          def matches_asset(manifest, asset):
+              digest = manifest.get("sha256")
+              return bool(digest) and asset.get("digest") == f"sha256:{digest}" and (
+                  manifest.get("asset") == asset.get("name")
+                  and manifest.get("size_bytes") == asset.get("size")
+              )
+
+          completed_matches = matches_asset(completed, completed_asset)
+          published_hashes = completed.get("source_hashes", {}) if completed_matches else {}
+          if not isinstance(published_hashes, dict):
+              published_hashes = {}
+          staging_is_newer = staging_asset.get("updated_at", "") > completed_asset.get("updated_at", "")
+          resume_staging = (
+              matches_asset(staging, staging_asset)
+              and staging.get("source_hashes") == current_hashes
+              and staging_is_newer
+          )
+          selected_asset = staging_asset if resume_staging else completed_asset
+          changes = {f"{name}_changed": int(published_hashes.get(name) != digest) for name, digest in current_hashes.items()}
+          changes["pending_state_exists"] = str(resume_staging).lower()
+          changes["changes_detected"] = str(resume_staging or any(
+              changes[f"{name}_changed"] for name in current_hashes
+          )).lower()
+          changes["restore_asset"] = selected_asset.get("name", "")
+          changes["restore_sha256"] = str(selected_asset.get("digest") or "").removeprefix("sha256:")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for name, value in changes.items():
+                  output.write(f"{name}={value}\n")
+          print(f"Publication reconciliation: {changes}")
+          PY
+
+      - name: Free Disk Space
+        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          echo "📊 Disk space before cleanup:"
+          df -h /
+
+          # Remove unnecessary large packages before CPU embedding dependencies.
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/swift
+          sudo rm -rf /usr/local/share/powershell
+          sudo rm -rf /usr/local/.ghcup
+          sudo apt-get clean
+
+          echo "📊 Disk space after cleanup:"
+          df -h /
+
       # =====================================================================
       # Caching (Critical for Performance)
       # =====================================================================
 
       - name: Cache pip packages
+        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@v6
         id: cache-pip
         with:
@@ -147,6 +210,7 @@ jobs:
             ${{ runner.os }}-pip-vectordb-
 
       - name: Cache HuggingFace models
+        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
         uses: actions/cache@v6
         id: cache-hf
         with:
@@ -160,6 +224,7 @@ jobs:
       # =====================================================================
 
       - name: Install Dependencies
+        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
         run: |
           python -m pip install --upgrade pip
 
@@ -175,91 +240,41 @@ jobs:
           echo "✅ Dependencies installed"
 
       - name: Restore latest vector database release asset
+        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ github.token }}
+          RESTORE_ASSET: ${{ steps.check-changes.outputs.restore_asset }}
+          RESTORE_SHA256: ${{ steps.check-changes.outputs.restore_sha256 }}
         run: |
           set -euo pipefail
 
-          if ! gh release view "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "ℹ️ No vector DB release found yet; using checked-out data/vector_db as seed"
+          if [ -z "$RESTORE_ASSET" ]; then
+            echo "ℹ️ No published vector DB asset found; using checked-out data/vector_db as seed"
             exit 0
           fi
 
-          rm -rf /tmp/lisboa_vector_db_release
-          mkdir -p /tmp/lisboa_vector_db_release
-
-          RESTORE_ASSET="$VECTOR_DB_STAGING_ASSET"
           if ! gh release download "$VECTOR_DB_RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "$RESTORE_ASSET" \
             --dir /tmp/lisboa_vector_db_release \
             --clobber; then
-            echo "ℹ️ No staging vector DB asset found; falling back to latest completed asset"
-            RESTORE_ASSET="$VECTOR_DB_RELEASE_ASSET"
-            if ! gh release download "$VECTOR_DB_RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --pattern "$RESTORE_ASSET" \
-              --dir /tmp/lisboa_vector_db_release \
-              --clobber; then
-              echo "ℹ️ Release exists but no vector DB asset is available yet"
-              exit 0
-            fi
+            echo "❌ Published seed could not be downloaded; leaving the release unchanged"
+            exit 1
           fi
 
-          if [ ! -f "/tmp/lisboa_vector_db_release/$RESTORE_ASSET" ]; then
-            echo "ℹ️ Release asset was not downloaded; using checked-out data/vector_db as seed"
-            exit 0
+          if [ -n "$RESTORE_SHA256" ]; then
+            printf '%s  %s\n' "$RESTORE_SHA256" "/tmp/lisboa_vector_db_release/$RESTORE_ASSET" | sha256sum --check --status
           fi
-
           rm -rf data/vector_db
           mkdir -p data/vector_db
-          unzip -q "/tmp/lisboa_vector_db_release/$RESTORE_ASSET" -d data/vector_db
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from agent.utils.vector_db_release import _safe_extract_zip
+
+          _safe_extract_zip(Path("/tmp/lisboa_vector_db_release") / os.environ["RESTORE_ASSET"], Path("data/vector_db"))
+          PY
           echo "✅ Restored vector database from GitHub Release asset: $RESTORE_ASSET"
-
-      # =====================================================================
-      # Check for Data Changes
-      # =====================================================================
-
-      - name: Check if JSON files changed
-        id: check-changes
-        env:
-          # The pipeline commits Events and Places separately, so compare against
-          # the commit it started from, not HEAD~1.
-          PIPELINE_BASE_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          BASE="HEAD~1"
-          if [ -n "$PIPELINE_BASE_SHA" ] && git cat-file -e "$PIPELINE_BASE_SHA^{commit}" 2>/dev/null; then
-            BASE="$PIPELINE_BASE_SHA"
-          fi
-          if git rev-parse --verify "$BASE" >/dev/null 2>&1; then
-            EVENTS_CHANGED=$(git diff --name-only "$BASE" HEAD -- 'data_collection/webscraping/events.json' | wc -l)
-            PLACES_CHANGED=$(git diff --name-only "$BASE" HEAD -- 'data_collection/webscraping/places.json' | wc -l)
-          else
-            EVENTS_CHANGED=1
-            PLACES_CHANGED=1
-          fi
-
-          PENDING_STATE_COUNT=0
-          if [ -d "data/vector_db/_sync_state" ]; then
-            PENDING_STATE_COUNT=$(find data/vector_db/_sync_state -maxdepth 1 -name '*.json' | wc -l)
-          fi
-          PENDING_STATE_EXISTS=false
-          if [ "$PENDING_STATE_COUNT" -gt 0 ]; then
-            PENDING_STATE_EXISTS=true
-          fi
-
-          echo "events_changed=$EVENTS_CHANGED" >> $GITHUB_OUTPUT
-          echo "places_changed=$PLACES_CHANGED" >> $GITHUB_OUTPUT
-          echo "pending_state_count=$PENDING_STATE_COUNT" >> $GITHUB_OUTPUT
-          echo "pending_state_exists=$PENDING_STATE_EXISTS" >> $GITHUB_OUTPUT
-
-          if [ "$EVENTS_CHANGED" -gt 0 ] || [ "$PLACES_CHANGED" -gt 0 ] || [ "$PENDING_STATE_EXISTS" = "true" ]; then
-            echo "changes_detected=true" >> $GITHUB_OUTPUT
-            echo "📝 Data changes or pending sync state detected"
-          else
-            echo "changes_detected=false" >> $GITHUB_OUTPUT
-            echo "ℹ️ No data changes detected"
-          fi
 
       # =====================================================================
       # Sync Vector Store (Incremental Batching)
@@ -270,6 +285,10 @@ jobs:
         timeout-minutes: 330 # Keep headroom for install, stats, and final repository operations
         env:
           GH_TOKEN: ${{ github.token }}
+          # Inputs reach the script as data, never as shell code.
+          INPUT_MAX_DOCS: ${{ github.event.inputs.max_docs }}
+          INPUT_REBUILD_EVENTS: ${{ github.event.inputs.rebuild_events }}
+          INPUT_REBUILD_PLACES: ${{ github.event.inputs.rebuild_places }}
         run: |
           echo "============================================================"
           echo "🔄 Starting Vector Store Sync"
@@ -306,6 +325,13 @@ jobs:
           source = Path("data/vector_db")
           target = Path(os.environ["TARGET_ASSET"])
 
+          if target.name == os.environ["VECTOR_DB_RELEASE_ASSET"]:
+              from agent.utils.vector_db_release import validate_vector_database
+
+              if any((source / "_sync_state").glob("*.json")):
+                  raise ValueError("A completed publication cannot contain pending sync state")
+              validate_vector_database(source)
+
           with ZipFile(target, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
               for path in sorted(source.rglob("*")):
                   if path.is_file():
@@ -322,18 +348,33 @@ jobs:
               exit 1
             fi
 
-            cat > "$target_manifest" <<EOF
-          {
-            "asset": "$target_asset",
-            "sha256": "$sha256",
-            "size_bytes": $size_bytes,
-            "source_repository": "$GITHUB_REPOSITORY",
-            "source_commit": "$GITHUB_SHA",
-            "workflow_run_id": "$GITHUB_RUN_ID",
-            "published_at": "$(date -u +'%Y-%m-%dT%H:%M:%SZ')",
-            "message": "$publish_msg"
+            TARGET_ASSET="$target_asset" TARGET_MANIFEST="$target_manifest" \
+            ASSET_SHA256="$sha256" ASSET_SIZE_BYTES="$size_bytes" PUBLISH_MESSAGE="$publish_msg" \
+            python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          completed = os.environ["TARGET_ASSET"] == os.environ["VECTOR_DB_RELEASE_ASSET"]
+          payload = {
+              "asset": os.environ["TARGET_ASSET"],
+              "sha256": os.environ["ASSET_SHA256"],
+              "size_bytes": int(os.environ["ASSET_SIZE_BYTES"]),
+              "source_repository": os.environ["GITHUB_REPOSITORY"],
+              "source_commit": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "message": os.environ["PUBLISH_MESSAGE"],
+              "complete": completed,
+              "source_hashes": {
+                  name: hashlib.sha256((Path("data_collection/webscraping") / f"{name}.json").read_bytes()).hexdigest()
+                  for name in ("events", "places")
+              },
           }
-          EOF
+          Path(os.environ["TARGET_MANIFEST"]).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+          PY
 
             if ! gh release view "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release create "$VECTOR_DB_RELEASE_TAG" \
@@ -353,21 +394,22 @@ jobs:
           }
 
           # Configure max docs per iteration (default: 200)
-          MAX_DOCS="${{ github.event.inputs.max_docs }}"
-          if [ -z "$MAX_DOCS" ]; then
-            MAX_DOCS=200
+          MAX_DOCS="${INPUT_MAX_DOCS:-200}"
+          if ! [[ "$MAX_DOCS" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            echo "❌ max_docs must be a whole number from 1 to 99999"
+            exit 1
           fi
 
           # Build base sync command
           BASE_SYNC_CMD="python tools/vector_store.py --no-gpu --max-docs $MAX_DOCS"
           SYNC_CMD="$BASE_SYNC_CMD"
 
-          if [ "${{ github.event.inputs.rebuild_events }}" == "true" ]; then
+          if [ "$INPUT_REBUILD_EVENTS" == "true" ]; then
             SYNC_CMD="$SYNC_CMD --rebuild-events"
             echo "⚠️ Force rebuilding events collection"
           fi
 
-          if [ "${{ github.event.inputs.rebuild_places }}" == "true" ]; then
+          if [ "$INPUT_REBUILD_PLACES" == "true" ]; then
             SYNC_CMD="$SYNC_CMD --rebuild-places"
             echo "⚠️ Force rebuilding places collection"
           fi
