@@ -313,7 +313,7 @@ Dockerfile          Container image for local and hosted deployment
 | Workflow | Trigger | Purpose |
 |---|---|---|
 | [`data_pipeline.yml`](./.github/workflows/data_pipeline.yml) | Daily at 04:00 UTC (places weekly, retried the next day after a failure) and manual runs | Refreshes the VisitLisboa events and places |
-| [`sync_vector_db.yml`](./.github/workflows/sync_vector_db.yml) | After successful or failed data refreshes and on manual dispatch | Reconciles Events and Places against the last completed ChromaDB release and publishes validated updates |
+| [`sync_vector_db.yml`](./.github/workflows/sync_vector_db.yml) | After successful or failed data refreshes on `main` and on manual dispatch | Reconciles Events and Places against the last completed ChromaDB release and publishes validated updates |
 | [`sync_transport_runtime_data.yml`](./.github/workflows/sync_transport_runtime_data.yml) | Daily at 03:25 UTC, relevant pushes to `main`, and manual runs | Publishes the Carris Urban and CP runtime assets |
 
 <a id="limitations-and-responsible-use"></a>

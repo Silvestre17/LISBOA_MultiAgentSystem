@@ -69,7 +69,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from tqdm import tqdm
 
 # ==========================================================================
-# Signal Handling (Exit Code 143 = SIGTERM from GitHub Actions)
+# Signal Handling (graceful SIGTERM returns exit code 2 if work remains)
 # ==========================================================================
 _graceful_exit_requested = False
 
@@ -247,6 +247,17 @@ class KnowledgeBase:
         """Return the checkpoint path for a collection sync."""
         return self._get_sync_state_dir() / f"{collection_name}.json"
 
+    def _pending_rebuild_path(self, collection_name: str) -> Path:
+        """Locate a rebuild requested before the indexer reached the collection."""
+        return Path(self.vector_db_path) / SYNC_STATE_DIRNAME / f"{collection_name}.rebuild"
+
+    def _defer_rebuild(self, collection_name: str) -> None:
+        """Keep an unstarted rebuild request in the next workflow checkpoint."""
+        marker = self._pending_rebuild_path(collection_name)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        print(f"   ↪ Saved rebuild request for {collection_name} for the next run.", flush=True)
+
     def _load_sync_state(self, collection_name: str) -> Optional[CollectionSyncState]:
         """Load persisted checkpoint metadata for a collection, when available."""
         state_path = self._get_sync_state_path(collection_name)
@@ -412,23 +423,19 @@ class KnowledgeBase:
             return {}
 
     def _delete_collection(self, collection_name: str) -> None:
-        """
-        Deletes a collection from the vector database.
+        """Delete a collection before rebuilding it.
 
         Args:
             collection_name (str): The name of the collection to delete.
         """
-        try:
-            vectorstore = self._get_collection(collection_name)
-            vectorstore.delete_collection()
-            with self._collections_lock:
-                self._collections.pop(collection_name, None)
-            print(
-                f"   \033[1;33m🗑️ Deleted collection: {collection_name}\033[0m",
-                flush=True,
-            )
-        except Exception as exc:
-            logger.warning("Could not delete vector collection %s: %s", collection_name, exc)
+        vectorstore = self._get_collection(collection_name)
+        vectorstore.delete_collection()
+        with self._collections_lock:
+            self._collections.pop(collection_name, None)
+        print(
+            f"   \033[1;33m🗑️ Deleted collection: {collection_name}\033[0m",
+            flush=True,
+        )
 
     def _extract_title(self, item: Dict[str, Any]) -> str:
         """
@@ -627,16 +634,24 @@ class KnowledgeBase:
             flush=True,
         )
 
-        sync_mode = "rebuild" if force_rebuild else "incremental"
-
-        if force_rebuild:
-            self._clear_sync_state(collection_name)
-            self._delete_collection(collection_name)
-
         current_docs = self._load_json_data(json_path, source_tag)
         if not current_docs:
             print(f"   \033[1;33m⚠️ No data loaded from {json_path}\033[0m", flush=True)
             return {"status": "error", "error": "No data loaded"}
+
+        pending_rebuild = self._pending_rebuild_path(collection_name)
+        rebuild_deferred = pending_rebuild.is_file()
+        force_rebuild = force_rebuild or rebuild_deferred
+        sync_mode = "rebuild" if force_rebuild else "incremental"
+        if force_rebuild:
+            if rebuild_deferred:
+                print(f"   ↪ Applying saved rebuild request for {collection_name}.", flush=True)
+            # A failed deletion must leave the saved rebuild request pending.
+            self._delete_collection(collection_name)
+            self._clear_sync_state(collection_name)
+            # From here, a checkpoint contains the reset collection. On the
+            # next run incremental indexing can fill only the remaining IDs.
+            pending_rebuild.unlink(missing_ok=True)
 
         print(f"   📂 Loaded {len(current_docs)} items from JSON", flush=True)
 
@@ -886,6 +901,10 @@ class KnowledgeBase:
 
         # Check for graceful exit signal between collections
         if _graceful_exit_requested:
+            if rebuild_events:
+                self._defer_rebuild(COLLECTION_EVENTS)
+            if rebuild_places:
+                self._defer_rebuild(COLLECTION_PLACES)
             print(
                 "\n\033[1;33m⚠️ Graceful exit requested, skipping remaining collections\033[0m",
                 flush=True,
@@ -901,6 +920,8 @@ class KnowledgeBase:
 
         # Check for graceful exit signal between collections
         if _graceful_exit_requested:
+            if rebuild_places:
+                self._defer_rebuild(COLLECTION_PLACES)
             print(
                 "\n\033[1;33m⚠️ Graceful exit requested, skipping remaining collections\033[0m",
                 flush=True,

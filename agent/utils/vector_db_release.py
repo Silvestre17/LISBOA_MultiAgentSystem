@@ -12,23 +12,29 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-import sqlite3
 import tempfile
 import threading
 import urllib.error
 import urllib.request
 import zipfile
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from config import Config
+from tools.vector_db_artifacts import (
+    CHROMA_SQLITE_FILENAME,
+    MAX_ARCHIVE_BYTES,
+    VECTOR_ARCHIVE,
+    VECTOR_MANIFEST,
+    extract_vector_archive,
+    uploaded_assets,
+    vector_publications,
+)
 
 
 GITHUB_API_BASE_URL = "https://api.github.com"
-CHROMA_SQLITE_FILENAME = "chroma.sqlite3"
 # Written next to chroma.sqlite3 so a later check can tell which release asset
 # a directory holds. ChromaDB ignores files it does not know.
 RELEASE_MARKER_FILENAME = ".lisboa_release.json"
@@ -37,11 +43,6 @@ _VECTOR_DB_READY_THIS_PROCESS = False
 # ETag of the release payload that matches the installed data, sent back as
 # If-None-Match so an unchanged release costs no download.
 _RELEASE_ETAG: str | None = None
-REQUIRED_COLLECTIONS = ("lisbon_pdf", "lisbon_places", "lisbon_events")
-MAX_ARCHIVE_BYTES = 1_800_000_000
-MAX_EXTRACTED_BYTES = 6_000_000_000
-MAX_ARCHIVE_FILES = 20_000
-
 
 @dataclass(frozen=True)
 class VectorDbReleaseStatus:
@@ -60,68 +61,6 @@ def _vector_db_is_present(vector_db_dir: Path) -> bool:
     """Return whether the local ChromaDB vector store appears usable."""
     chroma_db = vector_db_dir / CHROMA_SQLITE_FILENAME
     return chroma_db.exists() and chroma_db.is_file() and chroma_db.stat().st_size > 0
-
-
-def validate_vector_database(vector_db_dir: Path) -> dict[str, int]:
-    """Check a candidate store without generating embeddings or calling a provider.
-
-    Args:
-        vector_db_dir: Disposable candidate directory containing the Chroma store.
-
-    Returns:
-        dict[str, int]: Counts of the required collections.
-
-    Raises:
-        ValueError: The SQLite store or required collection cannot serve a query.
-    """
-    if not _vector_db_is_present(vector_db_dir):
-        raise ValueError("Vector database is missing or empty.")
-    sqlite_path = (vector_db_dir / CHROMA_SQLITE_FILENAME).resolve()
-    try:
-        with closing(sqlite3.connect(f"{sqlite_path.as_uri()}?mode=ro", uri=True)) as database:
-            if database.execute("PRAGMA quick_check").fetchone() != ("ok",):
-                raise ValueError("Vector database SQLite integrity check failed.")
-    except sqlite3.DatabaseError as exc:
-        raise ValueError("Vector database SQLite integrity check failed.") from exc
-
-    import chromadb
-    from chromadb.config import Settings
-
-    client = chromadb.PersistentClient(
-        path=str(vector_db_dir), settings=Settings(anonymized_telemetry=False)
-    )
-    counts: dict[str, int] = {}
-    try:
-        for name in REQUIRED_COLLECTIONS:
-            collection = client.get_collection(name=name, embedding_function=None)
-            count = collection.count()
-            counts[name] = count
-            if count == 0:
-                if name != "lisbon_events":
-                    raise ValueError(f"Required vector collection is empty: {name}")
-                continue
-            sample = collection.get(limit=1, include=["embeddings"])
-            embeddings = sample.get("embeddings")
-            if embeddings is None or len(embeddings) != 1:
-                raise ValueError(f"Vector collection has no usable embedding: {name}")
-            result = collection.query(
-                query_embeddings=[embeddings[0]], n_results=1, include=[]
-            )
-            if not result.get("ids") or not result["ids"][0]:
-                raise ValueError(f"Vector collection cannot return a neighbor: {name}")
-    except Exception as exc:
-        raise ValueError("Required vector collections could not be validated.") from exc
-    finally:
-        close = getattr(client, "close", None)
-        if close is not None:
-            close()
-        else:
-            # Chroma 1.4 (the legacy indexing environment) has no close API.
-            # This validation owns its candidate client and removes only its
-            # path-specific system, preserving unrelated stores in the process.
-            client._system.stop()
-            client._identifier_to_system.pop(client._identifier, None)
-    return counts
 
 
 def _build_headers(accept: str) -> dict[str, str]:
@@ -204,9 +143,15 @@ def _find_release_asset(release: dict[str, Any]) -> dict[str, Any]:
     if not asset_name:
         raise ValueError("VECTOR_DB_RELEASE_ASSET cannot be empty.")
 
-    for asset in release.get("assets", []):
-        if asset.get("name") == asset_name and asset.get("url"):
-            return asset
+    assets = uploaded_assets(release)
+    if asset_name == VECTOR_ARCHIVE:
+        publications = vector_publications(assets, VECTOR_ARCHIVE, VECTOR_MANIFEST)
+        if publications and publications[0][0].get("url"):
+            return publications[0][0]
+
+    legacy_asset = assets.get(asset_name)
+    if legacy_asset and legacy_asset.get("url"):
+        return legacy_asset
 
     raise FileNotFoundError(
         f"Release asset '{asset_name}' was not found in release '{release.get('tag_name', '')}'."
@@ -228,21 +173,6 @@ def _marker_matches_asset(marker: dict[str, Any], asset: dict[str, Any]) -> bool
         marker.get("asset_id") == asset.get("id")
         and marker.get("updated_at") == asset.get("updated_at")
     )
-
-
-def _safe_extract_zip(zip_path: Path, destination: Path) -> None:
-    """Extract a zip archive while preventing path traversal."""
-    destination_resolved = destination.resolve()
-
-    with zipfile.ZipFile(zip_path) as archive:
-        members = archive.infolist()
-        if len(members) > MAX_ARCHIVE_FILES or sum(member.file_size for member in members) > MAX_EXTRACTED_BYTES:
-            raise ValueError("Vector database archive exceeds extraction limits.")
-        for member in members:
-            target = (destination / member.filename).resolve()
-            if target != destination_resolved and destination_resolved not in target.parents:
-                raise ValueError(f"Unsafe path in vector DB archive: {member.filename}")
-        archive.extractall(destination)
 
 
 def _install_vector_db(extract_path: Path, vector_db_dir: Path) -> None:
@@ -287,7 +217,9 @@ def _download_and_install(asset: dict[str, Any], vector_db_dir: Path, timeout: i
         expected_digest = str(asset.get("digest") or "")
         if expected_digest and expected_digest != f"sha256:{sha256}":
             raise ValueError("Vector database archive does not match the release asset digest.")
-        _safe_extract_zip(archive_path, extract_path)
+        if asset.get("size") is not None and asset["size"] != size_bytes:
+            raise ValueError("Vector database archive size does not match the release asset.")
+        extract_vector_archive(archive_path, extract_path)
         if not _vector_db_is_present(extract_path):
             raise FileNotFoundError("Downloaded vector DB archive does not contain chroma.sqlite3.")
 

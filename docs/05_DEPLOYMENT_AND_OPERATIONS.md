@@ -73,7 +73,7 @@ Certificate verification is enabled by default. When the Metro gateway serves an
 | `LISBOA_EMBEDDINGS_BACKEND` | `local`, `cloudflare`, or `auto` (default: `cloudflare` when both Cloudflare values are set, otherwise `local`); the startup log names the active backend |
 | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` | Workers AI query embeddings (`@cf/baai/bge-m3`, L2-normalised like the store); the token needs only the "Workers AI: Read" permission |
 | `HF_TOKEN` | Read-only Hugging Face token for model downloads (local backend) |
-| `VECTOR_DB_RELEASE_ENABLED`, `VECTOR_DB_RELEASE_REPO`, `VECTOR_DB_RELEASE_TAG`, `VECTOR_DB_RELEASE_ASSET` | Download `vector_db.zip` from a GitHub Release when no local vector database exists |
+| `VECTOR_DB_RELEASE_ENABLED`, `VECTOR_DB_RELEASE_REPO`, `VECTOR_DB_RELEASE_TAG`, `VECTOR_DB_RELEASE_ASSET` | Download the latest completed ZIP from a GitHub Release when no local vector database exists. The default `vector_db.zip` tracks versioned publications and falls back to the original ZIP. An explicit asset name selects that file |
 | `VECTOR_DB_RELEASE_TOKEN` | GitHub token for release downloads and freshness checks; needed if the repository is private, recommended on Community Cloud, whose apps share the unauthenticated limit of 60 API calls per hour per IP |
 | `TRANSPORT_DATA_RELEASE_REPO`, `TRANSPORT_DATA_RELEASE_TAG` | Release that holds the transport runtime assets |
 | `CARRIS_RUNTIME_RELEASE_ENABLED`, `CARRIS_RUNTIME_RELEASE_ASSET`, `CP_RUNTIME_RELEASE_ENABLED`, `CP_RUNTIME_RELEASE_ASSET` | Last-known-good Carris Urban and CP SQLite files, used when a live GTFS download fails |
@@ -154,7 +154,7 @@ Streamlit Community Cloud runs `app.py` from `main`. Use the [stable LISBOA link
 | Access | Apps from public repositories start public. Otherwise use **App settings → Sharing → This app is public and searchable**, or **Share → Make this app public**. Anonymous visitors see "You do not have access to this app or it does not exist" for a private app and for a subdomain no app uses |
 | Hosted mode | `LISBOA_HOSTED="true"` in the secrets. The checkout path `/mount/src/<repo>` is also detected, but it is not a documented interface |
 | Embeddings | With `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN`, queries are embedded by Workers AI. Without them, semantic search is off: the log says so, place searches use the catalogue fallback, and the knowledge-base tool reports that it is unavailable |
-| Data | Each tool prepares its data on first use, in `/tmp/lisboa_runtime`: semantic search downloads the vector DB from the `vector-db-latest` release and checks it against the asset's SHA-256 digest, Carris Urban restores its `transport-data-latest` snapshot before rebuilding from the GTFS feed, and CP builds from its feed, using the release only when the feed fails. Every `LISBOA_DATA_REFRESH_HOURS` (6), a request starts a background check: the release is requested with its ETag, a newer `vector_db.zip` is installed next to the active copy and new searches switch to it, and the old copy is closed and deleted ten minutes later. The CP GTFS feed is re-checked at the same time; Carris Urban refreshes itself |
+| Data | Each tool prepares its data on first use, in `/tmp/lisboa_runtime`: semantic search checks the vector ZIP against the release asset's SHA-256 digest, Carris Urban tries its published snapshot first, and CP uses the release if its GTFS feed fails. After `LISBOA_DATA_REFRESH_HOURS` (6), a request can start a background refresh. New searches switch to the new index once it is installed beside the active copy. The old copy is closed after ten minutes. The CP feed is rechecked in the same refresh and Carris Urban refreshes itself |
 | Pushes | A push to `main` reaches the running app in almost real time: Streamlit re-imports the changed modules on the next rerun without restarting the process, so the downloaded data stay. A change to `requirements.txt` reinstalls and restarts the app. Reboot after a change to `config.py` |
 | Sleep | Apps without traffic for 12 hours sleep; the next visit starts a cold process, and each tool downloads its data on first use |
 | Limits | About 690 MB to 2.7 GB of memory (February 2024 figures, subject to change). The local embedding model needs more, which is why hosted queries use Workers AI. With `requirements.txt`, a cold start (downloads and GTFS builds included) peaked near 300 MB in a local test |
@@ -284,7 +284,7 @@ The analysis notebook `eval/benchmark_ablation_analysis.ipynb` also exports the 
 | Workflow | Trigger | Purpose | Main Output |
 |---|---|---|---|
 | `data_pipeline.yml` | Daily at **04:00 UTC**; manual runs with `events`, `places`, or `both` | Scrape VisitLisboa events daily and places weekly (7+ days after the last successful run, so a failure is retried the next day); each dataset is committed as soon as it is scraped | JSON artifacts committed under `data_collection/webscraping/` |
-| `sync_vector_db.yml` | After successful or failed `Update Lisbon Data` runs and on manual dispatch | Compares current Events and Places hashes with the validated completed publication. Resumes compatible staging work or runs an incremental sync when the release is behind | `vector_db.zip` (complete) or `vector_db_staging.zip` (in progress) on the `vector-db-latest` release |
+| `sync_vector_db.yml` | After successful or failed `Update Lisbon Data` runs on `main`, and on manual dispatch from the default branch | Compares current Events and Places hashes with the completed publication. Restores a compatible checkpoint when available | Versioned ZIP and manifest on the `vector-db-latest` release |
 | `sync_transport_runtime_data.yml` | Daily at **03:25 UTC**; pushes that change the transport release code; manual runs | Refresh the Carris Urban and CP runtime assets | Fixed-name ZIP files and a manifest on the `transport-data-latest` release |
 
 Community Cloud needs no workflow: it follows `main` and picks up new release data through the background refresh.
@@ -295,14 +295,13 @@ GitHub Actions schedules run in UTC, so 04:00 UTC is 05:00 in Lisbon during summ
 
 | Exit Code | Meaning |
 |---:|---|
-| `0` | Sync complete; the complete asset is published |
-| `2` | More work pending; a staging asset is published and the next iteration continues |
-| `143` | The runner stopped the process; a staging asset is published and a new run resumes from it |
+| `0` | The required update completed, or the published hashes already match the inputs |
+| `2` | Work remains. The workflow records a compatible checkpoint and reports the incomplete update |
 
-- Each run restores the staging asset first, falling back to the latest complete asset.
-- A run processes up to 10 batches of 200 documents by default (`max_docs` can be changed in manual runs).
-- Runs are serialized per branch, and the job timeout stays below GitHub's six-hour limit.
-- Events are synchronized before places, so time-sensitive updates arrive first.
+- Each run restores a verified checkpoint when it is newer than the completed release. The indexer compares the checkpointed contents with each current dataset and retains completed work when the source changes.
+- One process embeds up to 2,000 documents per collection by default. Manual runs use ten times the `max_docs` input. Events are synchronized before Places.
+- The workflow signals Python ahead of the job deadline so it can finish its current batch and checkpoint. The next scheduled or manual run can resume.
+- The manifest becomes available after the ZIP is uploaded and its digest is verified. The release keeps the latest two completed versions and the original ZIP as a fallback.
 - pip packages and Hugging Face models are cached between runs.
 
 ## 🩺 Troubleshooting

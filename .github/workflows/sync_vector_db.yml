@@ -1,49 +1,63 @@
 # ==========================================================================
 # Master Thesis - Vector Store Sync Workflow (GitHub Actions)
 #   - André Filipe Gomes Silvestre, 20240502
+# ==========================================================================
 #
-# Automatically syncs the vector database when JSON data files change.
-# This workflow triggers after the data pipeline completes.
+# Keeps the published Chroma index in sync with the VisitLisboa JSON datasets.
+# Runs after "Update Lisbon Data" on main or by manual dispatch on the default
+# branch. Failed scraper runs are eligible because they can still commit one
+# dataset before the other fails. Only one vector sync runs at a time.
 #
-# Strategy:
-#   1. Uses CPU-only inference (no GPU available in GitHub Actions)
-#   2. Caches pip packages and HuggingFace models to reduce runtime
-#   3. Processes documents in batches (200 docs per run = ~15-20 min)
-#   4. Multiple workflow runs handle large updates incrementally
-#   5. Publishes data/vector_db as a replaceable GitHub Release asset
-#   6. Handles SIGTERM (exit code 143) gracefully for runner timeouts
+# Strategy
+#   1. Compare both dataset hashes with the last completed release. Skip
+#      indexing when they match and there is no checkpoint or forced rebuild.
+#   2. Resume a usable checkpoint newer than the completed release, or restore
+#      the completed index. Use the repository seed if no archive is available.
+#   3. Use BGE-M3 on CPU, with Events indexed before Places. The default cap is
+#      2,000 documents per collection per run (10 times the max_docs input).
+#      The indexer saves progress after each embedding batch.
+#   4. On completion, validate the index and upload a versioned ZIP to
+#      vector-db-latest. Publish its manifest after verifying the ZIP upload.
+#      Retain the two newest completed versions and the legacy fallback ZIP.
+#   5. Exit 2 publishes a separate checkpoint and marks the run incomplete.
+#      The next eligible run can resume while the app uses the completed index.
 #
-# Cache sizes (approximate):
-#   - pip packages: ~350MB
-#   - HuggingFace model (bge-m3): ~2.5GB
-#   - Total: ~2.9GB (within GitHub Pro's 10GB limit)
+# Cache and runtime
+#   - Separate caches for pip downloads and the Hugging Face model. Entries
+#     observed on 2026-12-04 used ~0.58 GiB for pip and ~2.50 GiB for BGE-M3
+#     (~3.08 GiB combined). Check Actions > Caches for current sizes.
+#     The BGE-M3 weights alone are about 2.27 GB on Hugging Face.
+#     https://huggingface.co/BAAI/bge-m3/tree/main
+#   - Runtime depends on pending documents and cache hits. The job allows
+#     360 min, the sync and publish step 330 min, and the indexer receives
+#     SIGTERM after 300 min with up to 5 min to finish its current batch.
+#     A graceful exit with work pending returns 2, leaving time to upload.
 #
-# Runtime note:
-#   - Sync time varies with the number of changed documents and CPU-only embedding work.
-#   - Large resumptions can span multiple committed iterations and multiple daily runs.
-#
-# GitHub Actions Limits (GitHub-hosted standard runners, docs checked 2026-03):
-#   - Max runtime per job: 6 hours
-#   - Max concurrent jobs: 20 (Free) / 40 (Pro)
-#   - Included artifact storage: 500MB (Free) / 1GB (Pro)
-#   - Included minutes: 2000/month (Free) / 3000/month (Pro)
-#   - Default cache storage allowance: 10GB per repository
+# GitHub Actions limits for standard hosted runners (checked 2026-12-04)
+#   - Job execution limit is 6 hours. Standard runner concurrency is
+#     20 jobs on GitHub Free and 40 on GitHub Pro.
+#   - Standard runner compute is free for public repositories. For private
+#     repositories, the monthly compute allowance is USD 12 (Free) or
+#     USD 18 (Pro), debited at the applicable runner rate.
+#   - Included Actions artifact storage is 500 MB (Free) or 1 GB (Pro),
+#     shared with GitHub Packages. Cache storage has its own included
+#     allowance of 10 GB per repository on both plans.
+#   - Limits: https://docs.github.com/en/actions/reference/limits
+#   - Billing: https://docs.github.com/en/billing/concepts/product-billing/github-actions
 # ==========================================================================
 
 name: Sync Vector Database
 
 concurrency:
-  group: sync-vector-db-${{ github.ref }}
+  # Every run writes to the same release. Let the active publication finish.
+  group: sync-vector-db
   cancel-in-progress: false
 
 on:
-  # Trigger after data pipeline completes
   workflow_run:
     workflows: ["Update Lisbon Data"]
-    types:
-      - completed
-
-  # Allow manual trigger
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       rebuild_events:
@@ -57,46 +71,38 @@ on:
         default: false
         type: boolean
       max_docs:
-        description: "Max docs per run (default: 200)"
+        description: "Per-collection run limit divided by 10 (default 200 gives 2000 documents)"
         required: false
         default: "200"
         type: string
 
 permissions:
+  # Required to create the release and publish or remove its assets.
   contents: write
 
 env:
-  PYTHON_VERSION: "3.12"
-  # Force unbuffered output to see logs immediately
+  # Show indexing progress in real time, including during a long CPU batch.
   PYTHONUNBUFFERED: "1"
-  # Disable telemetry for faster startup
+  # Disable SDK telemetry in the indexing runner.
   OTEL_SDK_DISABLED: "true"
   ANONYMIZED_TELEMETRY: "false"
   CHROMA_TELEMETRY: "false"
-  # HuggingFace cache directory
   HF_HOME: ${{ github.workspace }}/.cache/huggingface
+  LISBOA_EMBEDDINGS_BACKEND: local
+  VECTOR_DB_DIR: ${{ github.workspace }}/data/vector_db
   VECTOR_DB_RELEASE_TAG: vector-db-latest
-  VECTOR_DB_RELEASE_ASSET: vector_db.zip
-  VECTOR_DB_MANIFEST_ASSET: vector_db_manifest.json
-  VECTOR_DB_STAGING_ASSET: vector_db_staging.zip
-  VECTOR_DB_STAGING_MANIFEST_ASSET: vector_db_staging_manifest.json
-  VECTOR_DB_RELEASE_MAX_BYTES: "1800000000"
+  # Pass dispatch inputs as data to the shell.
+  INPUT_MAX_DOCS: ${{ github.event.inputs.max_docs }}
+  INPUT_REBUILD_EVENTS: ${{ github.event.inputs.rebuild_events }}
+  INPUT_REBUILD_PLACES: ${{ github.event.inputs.rebuild_places }}
 
 jobs:
   sync-vector-db:
-    # A failed pipeline run may still have committed one dataset (Events before a
-    # failed Places scrape), so failures are synced too; the change check below
-    # reconciles the datasets with the last completed publication.
-    if: ${{ github.event_name == 'workflow_dispatch' || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) }}
-
+    # A scraper may commit Events before a later Places failure.
+    if: github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion))
     runs-on: ubuntu-latest
-    timeout-minutes: 360 # GitHub-hosted runner hard limit is 6 hours per job
-
+    timeout-minutes: 360
     steps:
-      # =====================================================================
-      # Setup
-      # =====================================================================
-
       - name: Checkout Repository
         uses: actions/checkout@v7
         with:
@@ -106,403 +112,133 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python-version: "3.12"
 
-      - name: Check if JSON files changed
-        id: check-changes
+      - name: Check published datasets
+        id: reconcile
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p /tmp/lisboa_vector_db_release
-          if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VECTOR_DB_RELEASE_TAG" > /tmp/lisboa_vector_db_release/release.json; then
-            echo '{}' > /tmp/lisboa_vector_db_release/release.json
-          fi
-          for manifest in "$VECTOR_DB_MANIFEST_ASSET" "$VECTOR_DB_STAGING_MANIFEST_ASSET"; do
-            gh release download "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --pattern "$manifest" --dir /tmp/lisboa_vector_db_release --clobber || true
-          done
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
+        run: python -m scripts.publish_vector_db reconcile
 
-          manifest_dir = Path("/tmp/lisboa_vector_db_release")
-          def read_json(path):
-              try:
-                  payload = json.loads(path.read_text(encoding="utf-8"))
-                  return payload if isinstance(payload, dict) else {}
-              except (OSError, ValueError):
-                  return {}
-
-          release = read_json(manifest_dir / "release.json")
-          assets = {asset["name"]: asset for asset in release.get("assets", [])}
-          completed = read_json(manifest_dir / os.environ["VECTOR_DB_MANIFEST_ASSET"])
-          staging = read_json(manifest_dir / os.environ["VECTOR_DB_STAGING_MANIFEST_ASSET"])
-          completed_asset = assets.get(os.environ["VECTOR_DB_RELEASE_ASSET"], {})
-          staging_asset = assets.get(os.environ["VECTOR_DB_STAGING_ASSET"], {})
-          current_hashes = {
-              name: hashlib.sha256((Path("data_collection/webscraping") / f"{name}.json").read_bytes()).hexdigest()
-              for name in ("events", "places")
-          }
-          def matches_asset(manifest, asset):
-              digest = manifest.get("sha256")
-              return bool(digest) and asset.get("digest") == f"sha256:{digest}" and (
-                  manifest.get("asset") == asset.get("name")
-                  and manifest.get("size_bytes") == asset.get("size")
-              )
-
-          completed_matches = matches_asset(completed, completed_asset)
-          published_hashes = completed.get("source_hashes", {}) if completed_matches else {}
-          if not isinstance(published_hashes, dict):
-              published_hashes = {}
-          staging_is_newer = staging_asset.get("updated_at", "") > completed_asset.get("updated_at", "")
-          resume_staging = (
-              matches_asset(staging, staging_asset)
-              and staging.get("source_hashes") == current_hashes
-              and staging_is_newer
-          )
-          selected_asset = staging_asset if resume_staging else completed_asset
-          changes = {f"{name}_changed": int(published_hashes.get(name) != digest) for name, digest in current_hashes.items()}
-          changes["pending_state_exists"] = str(resume_staging).lower()
-          changes["changes_detected"] = str(resume_staging or any(
-              changes[f"{name}_changed"] for name in current_hashes
-          )).lower()
-          changes["restore_asset"] = selected_asset.get("name", "")
-          changes["restore_sha256"] = str(selected_asset.get("digest") or "").removeprefix("sha256:")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              for name, value in changes.items():
-                  output.write(f"{name}={value}\n")
-          print(f"Publication reconciliation: {changes}")
-          PY
-
-      - name: Free Disk Space
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
+      - name: Free disk space
+        if: steps.reconcile.outputs.changes_detected == 'true'
         run: |
           echo "📊 Disk space before cleanup:"
           df -h /
-
-          # Remove unnecessary large packages before CPU embedding dependencies.
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo rm -rf /usr/share/swift
-          sudo rm -rf /usr/local/share/powershell
-          sudo rm -rf /usr/local/.ghcup
+          # Free room for the archive, model weights and CPU dependencies.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
           sudo apt-get clean
-
           echo "📊 Disk space after cleanup:"
           df -h /
 
-      # =====================================================================
-      # Caching (Critical for Performance)
-      # =====================================================================
-
-      - name: Cache pip packages
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/cache@v6
-        id: cache-pip
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-vectordb-${{ hashFiles('requirements_github_action_vectordb.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-vectordb-
-
-      - name: Cache HuggingFace models
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
-        uses: actions/cache@v6
-        id: cache-hf
-        with:
-          path: ${{ env.HF_HOME }}
-          key: ${{ runner.os }}-hf-bge-m3-v1
-          restore-keys: |
-            ${{ runner.os }}-hf-bge-m3-
-
-      # =====================================================================
-      # Install Dependencies
-      # =====================================================================
-
-      - name: Install Dependencies
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
-        run: |
-          python -m pip install --upgrade pip
-
-          # Install PyTorch CPU-only FIRST (before other packages that depend on it)
-          # This avoids downloading the 3GB+ CUDA version
-          echo "📦 Installing PyTorch (CPU-only)..."
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-
-          # Install remaining dependencies
-          echo "📦 Installing other dependencies..."
-          pip install -r requirements_github_action_vectordb.txt
-
-          echo "✅ Dependencies installed"
-
-      - name: Restore latest vector database release asset
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
+      - name: Restore vector database
+        if: steps.reconcile.outputs.changes_detected == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESTORE_ASSET: ${{ steps.check-changes.outputs.restore_asset }}
-          RESTORE_SHA256: ${{ steps.check-changes.outputs.restore_sha256 }}
+          RESTORE_ASSET: ${{ steps.reconcile.outputs.restore_asset }}
+          RESTORE_SHA256: ${{ steps.reconcile.outputs.restore_sha256 }}
         run: |
           set -euo pipefail
-
-          if [ -z "$RESTORE_ASSET" ]; then
-            echo "ℹ️ No published vector DB asset found; using checked-out data/vector_db as seed"
+          if [[ -z "$RESTORE_ASSET" ]]; then
+            echo "No previous release asset. Using the repository seed."
             exit 0
           fi
-
-          if ! gh release download "$VECTOR_DB_RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "$RESTORE_ASSET" \
-            --dir /tmp/lisboa_vector_db_release \
-            --clobber; then
-            echo "❌ Published seed could not be downloaded; leaving the release unchanged"
+          echo "📦 Downloading vector index seed: $RESTORE_ASSET"
+          if ! gh release download "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$RESTORE_ASSET" --dir "$RUNNER_TEMP" --clobber; then
+            echo "::error::Could not download the vector index seed $RESTORE_ASSET."
             exit 1
           fi
-
-          if [ -n "$RESTORE_SHA256" ]; then
-            printf '%s  %s\n' "$RESTORE_SHA256" "/tmp/lisboa_vector_db_release/$RESTORE_ASSET" | sha256sum --check --status
+          if [[ -n "$RESTORE_SHA256" ]]; then
+            printf '%s  %s\n' "$RESTORE_SHA256" "$RUNNER_TEMP/$RESTORE_ASSET" | sha256sum --check
+          else
+            echo "::warning::The legacy seed has no published SHA-256 digest."
           fi
+          # Replace the checkout seed only after the release download is verified.
           rm -rf data/vector_db
-          mkdir -p data/vector_db
           python - <<'PY'
           import os
           from pathlib import Path
-          from agent.utils.vector_db_release import _safe_extract_zip
+          from tools.vector_db_artifacts import extract_vector_archive
 
-          _safe_extract_zip(Path("/tmp/lisboa_vector_db_release") / os.environ["RESTORE_ASSET"], Path("data/vector_db"))
+          archive = Path(os.environ["RUNNER_TEMP"]) / os.environ["RESTORE_ASSET"]
+          extract_vector_archive(archive, Path("data/vector_db"))
           PY
-          echo "✅ Restored vector database from GitHub Release asset: $RESTORE_ASSET"
+          echo "✅ Restored vector index from $RESTORE_ASSET"
 
-      # =====================================================================
-      # Sync Vector Store (Incremental Batching)
-      # =====================================================================
+      # The pip cache follows the requirements hash. Model weights use a separate key.
+      - name: Cache pip packages
+        if: steps.reconcile.outputs.changes_detected == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-vectordb-${{ hashFiles('requirements_github_action_vectordb.txt') }}
+          restore-keys: ${{ runner.os }}-pip-vectordb-
 
-      - name: Sync Vector Database
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
-        timeout-minutes: 330 # Keep headroom for install, stats, and final repository operations
+      - name: Cache Hugging Face model
+        if: steps.reconcile.outputs.changes_detected == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.HF_HOME }}
+          key: ${{ runner.os }}-hf-bge-m3-v1
+          restore-keys: ${{ runner.os }}-hf-bge-m3-
+
+      - name: Install indexing dependencies
+        if: steps.reconcile.outputs.changes_detected == 'true'
+        run: |
+          # Install CPU-only PyTorch first to avoid pulling CUDA dependencies.
+          echo "📦 Installing PyTorch (CPU-only)..."
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          echo "📦 Installing remaining indexing dependencies..."
+          python -m pip install -r requirements_github_action_vectordb.txt
+          python -c "from chromadb import PersistentClient; from tools.vector_db_artifacts import validate_vector_database"
+          echo "✅ Indexing dependencies import successfully"
+
+      - name: Sync and publish vector index
+        if: steps.reconcile.outputs.changes_detected == 'true'
+        timeout-minutes: 330
         env:
           GH_TOKEN: ${{ github.token }}
-          # Inputs reach the script as data, never as shell code.
-          INPUT_MAX_DOCS: ${{ github.event.inputs.max_docs }}
-          INPUT_REBUILD_EVENTS: ${{ github.event.inputs.rebuild_events }}
-          INPUT_REBUILD_PLACES: ${{ github.event.inputs.rebuild_places }}
         run: |
-          echo "============================================================"
-          echo "🔄 Starting Vector Store Sync"
-          echo "============================================================"
-
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-
-          publish_vector_db_asset() {
-            local publish_msg="$1"
-            local target_asset="$2"
-            local target_manifest="$3"
-
-            if [ ! -d "data/vector_db" ]; then
-              echo "ℹ️ data/vector_db does not exist; nothing to publish"
-              return 0
-            fi
-
-            local file_count
-            file_count=$(find data/vector_db -type f | wc -l | tr -d ' ')
-            if [ "$file_count" -eq 0 ]; then
-              echo "ℹ️ data/vector_db is empty; nothing to publish"
-              return 0
-            fi
-
-            rm -f "$target_asset" "$target_manifest"
-
-            TARGET_ASSET="$target_asset" \
-            python - <<'PY'
-          import os
-          from pathlib import Path
-          from zipfile import ZIP_DEFLATED, ZipFile
-
-          source = Path("data/vector_db")
-          target = Path(os.environ["TARGET_ASSET"])
-
-          if target.name == os.environ["VECTOR_DB_RELEASE_ASSET"]:
-              from agent.utils.vector_db_release import validate_vector_database
-
-              if any((source / "_sync_state").glob("*.json")):
-                  raise ValueError("A completed publication cannot contain pending sync state")
-              validate_vector_database(source)
-
-          with ZipFile(target, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
-              for path in sorted(source.rglob("*")):
-                  if path.is_file():
-                      archive.write(path, path.relative_to(source).as_posix())
-          PY
-
-            local sha256
-            local size_bytes
-            sha256=$(sha256sum "$target_asset" | awk '{print $1}')
-            size_bytes=$(wc -c < "$target_asset" | tr -d ' ')
-            if [ "$size_bytes" -gt "$VECTOR_DB_RELEASE_MAX_BYTES" ]; then
-              echo "❌ $target_asset is too large: $size_bytes bytes"
-              echo "   Limit configured by VECTOR_DB_RELEASE_MAX_BYTES: $VECTOR_DB_RELEASE_MAX_BYTES bytes"
-              exit 1
-            fi
-
-            TARGET_ASSET="$target_asset" TARGET_MANIFEST="$target_manifest" \
-            ASSET_SHA256="$sha256" ASSET_SIZE_BYTES="$size_bytes" PUBLISH_MESSAGE="$publish_msg" \
-            python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from datetime import datetime, timezone
-          from pathlib import Path
-
-          completed = os.environ["TARGET_ASSET"] == os.environ["VECTOR_DB_RELEASE_ASSET"]
-          payload = {
-              "asset": os.environ["TARGET_ASSET"],
-              "sha256": os.environ["ASSET_SHA256"],
-              "size_bytes": int(os.environ["ASSET_SIZE_BYTES"]),
-              "source_repository": os.environ["GITHUB_REPOSITORY"],
-              "source_commit": os.environ["GITHUB_SHA"],
-              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
-              "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "message": os.environ["PUBLISH_MESSAGE"],
-              "complete": completed,
-              "source_hashes": {
-                  name: hashlib.sha256((Path("data_collection/webscraping") / f"{name}.json").read_bytes()).hexdigest()
-                  for name in ("events", "places")
-              },
-          }
-          Path(os.environ["TARGET_MANIFEST"]).write_text(json.dumps(payload, indent=2), encoding="utf-8")
-          PY
-
-            if ! gh release view "$VECTOR_DB_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release create "$VECTOR_DB_RELEASE_TAG" \
-                --repo "$GITHUB_REPOSITORY" \
-                --title "Latest LISBOA Vector Database" \
-                --notes "Automatically updated vector database artifact for the LISBOA Space." \
-                --latest=false
-            fi
-
-            gh release upload "$VECTOR_DB_RELEASE_TAG" \
-              "$target_asset" \
-              "$target_manifest" \
-              --repo "$GITHUB_REPOSITORY" \
-              --clobber
-
-            echo "✅ Published vector DB release asset ($target_asset): $publish_msg"
-          }
-
-          # Configure max docs per iteration (default: 200)
-          MAX_DOCS="${INPUT_MAX_DOCS:-200}"
-          if ! [[ "$MAX_DOCS" =~ ^[1-9][0-9]{0,4}$ ]]; then
-            echo "❌ max_docs must be a whole number from 1 to 99999"
+          set -euo pipefail
+          max_docs="${INPUT_MAX_DOCS:-200}"
+          if ! [[ "$max_docs" =~ ^[1-9][0-9]{0,4}$ ]]; then
+            echo "::error::max_docs must be a whole number from 1 to 99999"
             exit 1
           fi
-
-          # Build base sync command
-          BASE_SYNC_CMD="python tools/vector_store.py --no-gpu --max-docs $MAX_DOCS"
-          SYNC_CMD="$BASE_SYNC_CMD"
-
-          if [ "$INPUT_REBUILD_EVENTS" == "true" ]; then
-            SYNC_CMD="$SYNC_CMD --rebuild-events"
-            echo "⚠️ Force rebuilding events collection"
+          # Keep the former ten-window work budget in one process. Python still
+          # batches embeddings and persists its local checkpoint after each batch.
+          args=(--no-gpu --max-docs "$((10 * max_docs))")
+          if [[ "${INPUT_REBUILD_EVENTS:-}" == true ]]; then
+            args+=(--rebuild-events)
+            echo "⚠️ Force rebuilding the Events collection"
+          fi
+          if [[ "${INPUT_REBUILD_PLACES:-}" == true ]]; then
+            args+=(--rebuild-places)
+            echo "⚠️ Force rebuilding the Places collection"
           fi
 
-          if [ "$INPUT_REBUILD_PLACES" == "true" ]; then
-            SYNC_CMD="$SYNC_CMD --rebuild-places"
-            echo "⚠️ Force rebuilding places collection"
-          fi
-
-          echo "Command: $SYNC_CMD"
-          echo ""
-
-          # Incremental sync loop
-          # Exit codes: 0 = complete, 2 = more work pending, other = error
-          # Total capacity: 10 iterations × 200 docs = 2000 docs max per workflow run
-          MAX_ITERATIONS=10
-          TOTAL_PROCESSED=0
-
-          for i in $(seq 1 $MAX_ITERATIONS); do
-            echo "────────────────────────────────────────────────────────────"
-            echo "📦 Batch $i/$MAX_ITERATIONS (max $MAX_DOCS docs per batch)"
-            echo "────────────────────────────────────────────────────────────"
-            
-            # Run sync and capture exit code
-            set +e  # Don't exit on non-zero
-            $SYNC_CMD
-            EXIT_CODE=$?
-            set -e
-            # A rebuild flag deletes the collection, so only the first batch
-            # carries it; the next batches continue from what it indexed.
-            SYNC_CMD="$BASE_SYNC_CMD"
-
-            COMMIT_MSG="Vector DB Sync: $(date +'%Y-%m-%d %H:%M') [batch-$i]"
-            if [ "${{ steps.check-changes.outputs.events_changed }}" -gt 0 ]; then
-              COMMIT_MSG="$COMMIT_MSG [events]"
-            fi
-            if [ "${{ steps.check-changes.outputs.places_changed }}" -gt 0 ]; then
-              COMMIT_MSG="$COMMIT_MSG [places]"
-            fi
-            if [ "${{ steps.check-changes.outputs.pending_state_exists }}" = "true" ]; then
-              COMMIT_MSG="$COMMIT_MSG [resume]"
-            fi
-
-            echo ""
-            echo "Exit code: $EXIT_CODE"
-            
-            # Handle different exit codes (including SIGTERM = 143)
-            if [ $EXIT_CODE -eq 0 ]; then
-              publish_vector_db_asset "$COMMIT_MSG [complete]" "$VECTOR_DB_RELEASE_ASSET" "$VECTOR_DB_MANIFEST_ASSET"
-              # The next run restores the staging asset first; once complete it is stale.
-              for staging_asset in "$VECTOR_DB_STAGING_ASSET" "$VECTOR_DB_STAGING_MANIFEST_ASSET"; do
-                gh release delete-asset "$VECTOR_DB_RELEASE_TAG" "$staging_asset" --repo "$GITHUB_REPOSITORY" --yes || true
-              done
-              echo "✅ Sync complete (all documents processed)"
-              break
-            elif [ $EXIT_CODE -eq 2 ]; then
-              publish_vector_db_asset "$COMMIT_MSG [staging]" "$VECTOR_DB_STAGING_ASSET" "$VECTOR_DB_STAGING_MANIFEST_ASSET"
-              echo "⏳ More work pending, continuing..."
-              TOTAL_PROCESSED=$((TOTAL_PROCESSED + MAX_DOCS))
-            elif [ $EXIT_CODE -eq 143 ]; then
-              publish_vector_db_asset "$COMMIT_MSG [staging]" "$VECTOR_DB_STAGING_ASSET" "$VECTOR_DB_STAGING_MANIFEST_ASSET"
-              # SIGTERM received (runner timeout/memory pressure)
-              echo "⚠️ SIGTERM received (exit code 143) - runner terminated process"
-              echo "   Work completed so far has been saved"
-              echo "   Re-run workflow to continue processing"
-              exit 0  # Exit gracefully so commit step runs
-            else
-              echo "❌ Sync failed with exit code $EXIT_CODE"
-              exit $EXIT_CODE
-            fi
-            
-            # Warn if max iterations reached with work pending
-            if [ $i -eq $MAX_ITERATIONS ] && [ $EXIT_CODE -eq 2 ]; then
-              echo ""
-              echo "⚠️ WARNING: Reached max iterations ($MAX_ITERATIONS)"
-              echo "   Processed approximately: $TOTAL_PROCESSED documents"
-              echo "   More documents remain pending"
-              echo "   → Re-run this workflow to continue processing"
-              echo "   → Or increase max_docs parameter for larger batches"
-            fi
-          done
-
-          echo ""
-          echo "============================================================"
-          echo "✅ Vector Store Sync Completed"
-          echo "============================================================"
-
-      - name: Show Vector DB Stats
-        if: steps.check-changes.outputs.changes_detected == 'true' || github.event_name == 'workflow_dispatch'
-        run: |
-          python tools/vector_store.py --stats --no-gpu
-
-      # =====================================================================
-      # Skip notification
-      # =====================================================================
-
-      - name: Skip Notification
-        if: steps.check-changes.outputs.changes_detected == 'false' && github.event_name != 'workflow_dispatch'
-        run: |
-          echo "ℹ️ Skipped: No JSON data changes detected"
-          echo "Vector database is already up-to-date and there is no pending sync state"
+          # Ask Python to stop before the job timeout, leaving time to upload.
+          echo "🔄 Starting vector index sync"
+          printf 'Indexer command:'
+          printf ' %q' python tools/vector_store.py "${args[@]}"
+          printf '\n'
+          result=0
+          timeout --preserve-status --kill-after=5m 300m python tools/vector_store.py "${args[@]}" || result=$?
+          printf '\nIndexer exit code: %s (elapsed: %s s)\n' "$result" "$SECONDS"
+          case "$result" in
+            0)
+              python -m scripts.publish_vector_db complete
+              echo "✅ Vector index sync and publication complete"
+              ;;
+            2)
+              echo "⏳ More work pending. Publishing a checkpoint for the next run."
+              python -m scripts.publish_vector_db checkpoint
+              echo "::error::Index incomplete. A checkpoint was saved for the next run."
+              exit 2
+              ;;
+            *)
+              echo "::error::Indexer stopped with exit code $result before publication."
+              exit "$result"
+              ;;
+          esac
