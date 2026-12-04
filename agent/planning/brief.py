@@ -558,15 +558,17 @@ def _plan_components_for_search(brief: PlanBrief) -> List[PlanComponent]:
         kinds.add("attraction")
     window = normalize_text(brief.time_window)
     full_day_evening = full_day_with_evening(brief)
+    lunch_in_window = not brief.end_time or brief.end_time > "12:00"
+    dinner_in_window = not brief.end_time or brief.end_time > "19:00"
     # A dinner the user asked for does not stand in for the lunch of a full day.
     lunch_kinds = {"restaurant", "lunch"} if full_day_evening else {"restaurant", "lunch", "dinner"}
-    if (brief.days > 1 or is_full_day_window(brief.time_window)) and not kinds & lunch_kinds:
+    if lunch_in_window and (brief.days > 1 or is_full_day_window(brief.time_window)) and not kinds & lunch_kinds:
         components.append(PlanComponent(kind="lunch"))
     evening = bool(re.search(r"evening|night|noite", window))
     # An evening plan built around a visit or an event usually includes dinner.
-    if re.search(r"evening|night|sunset|noite|fim de tarde|por do sol", window) and not kinds & FOOD_COMPONENT_KINDS:
+    if dinner_in_window and re.search(r"evening|night|sunset|noite|fim de tarde|por do sol", window) and not kinds & FOOD_COMPONENT_KINDS:
         components.append(PlanComponent(kind="dinner"))
-    elif (full_day_evening or brief.days > 1) and not kinds & {"restaurant", "dinner"}:
+    elif dinner_in_window and (full_day_evening or brief.days > 1) and not kinds & {"restaurant", "dinner"}:
         components.append(PlanComponent(kind="dinner"))
     # After dinner, a full day or an evening ends with a fado house, a bar, or
     # live music (and the day's events, searched apart), unless it is for children.

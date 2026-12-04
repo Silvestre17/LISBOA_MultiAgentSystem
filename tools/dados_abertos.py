@@ -429,7 +429,7 @@ def extract_name(properties: Dict) -> str:
         if field in properties and properties[field]:
             addr = str(properties[field]).strip()
             if len(addr) > 5:  # Only use meaningful addresses
-                return f"Local: {addr[:50]}" if len(addr) > 50 else f"Local: {addr}"
+                return addr
 
     # Priority 4: Use any field containing 'nome' or 'name' (case-insensitive)
     for key, value in properties.items():
@@ -764,6 +764,7 @@ def find_nearby_services(
     max_results: int = 5,
     category: Optional[str] = None,
     language: Optional[str] = None,
+    public_only: bool = False,
 ) -> str:
     """
     Search for public services in Lisbon (pharmacies, hospitals, schools, etc.)
@@ -781,6 +782,8 @@ def find_nearby_services(
                                  Use list_service_categories() to see all categories.
         language (str, optional): Output language. Use ``"pt"`` for PT-PT labels,
             ``"en"`` for English labels. If omitted, inferred from the query text.
+        public_only (bool): For libraries, require metadata showing municipal
+            ownership or general public access.
 
     Returns:
         str: Formatted list of services with names, addresses, and distances.
@@ -882,6 +885,32 @@ def find_nearby_services(
         if any(marker in record_text for marker in excluded_markers):
             return False
         return False
+
+    def _library_has_public_access(properties: Dict[str, Any]) -> bool:
+        """Require affirmative source metadata for a public-library request."""
+        source_text = _fold_text(" ".join(str(properties.get(key) or "") for key in (
+            "INF_FONTE", "INF_SITE", "INF_EMAIL", "INF_DESCRICAO",
+        )))
+        if re.search(
+            r"\b(?:nao\s+(?:esta\s+)?aberta?\s+ao\s+publico|"
+            r"not\s+open\s+to\s+the\s+public|acesso\s+(?:exclusivo|restrito))\b",
+            source_text,
+        ):
+            return False
+        return bool(re.search(
+            r"\b(?:rede\s+blx|biblioteca\s+(?:municipal|da\s+junta\s+de\s+freguesia)|"
+            r"aberta?\s+ao\s+(?:publico\s+em\s+geral\b|publico(?=[.!;\n]|$))|"
+            r"acesso\s+livre\s+ao\s+publico(?=[.!;\n]|$)|"
+            r"open\s+to\s+the\s+(?:general\s+public\b|public(?=[.!;\n]|$)))\b"
+            r"|(?:^|[/.@\s])(?:blx\.)?cm-lisboa\.pt(?:[/\s]|$)",
+            source_text,
+        ))
+
+    public_library_request = (public_only or bool(re.search(
+        r"\b(?:public|municipal|publicas?|publicos?|municipais)\b", _fold_text(service_type),
+    ))) and bool(re.search(
+        r"bibliotec|librar", _fold_text(service_type),
+    ))
 
     def _service_icon_and_heading(dataset_title: str, requested_service: str) -> tuple[str, str]:
         """Build a localized heading for any selected municipal service dataset.
@@ -1196,6 +1225,9 @@ def find_nearby_services(
                 ):
                     continue
 
+                if public_library_request and not _library_has_public_access(properties):
+                    continue
+
                 candidate_results.append({
                     'name': name,
                     'address': address,
@@ -1221,6 +1253,14 @@ def find_nearby_services(
         dataset_errors.append(f"{title}: no usable location records")
 
     if not results:
+        if public_library_request and selected_title == "" and any(
+            "no usable location records" in error for error in dataset_errors
+        ):
+            return (
+                "❌ Não encontrei bibliotecas com acesso público confirmado nos registos disponíveis."
+                if is_pt else
+                "❌ I found no libraries with confirmed public access in the available records."
+            )
         if dataset_errors:
             return (
                 (
@@ -1284,6 +1324,8 @@ def find_nearby_services(
         return f"{name} {duplicate_name_indexes[name]}"
 
     item_icon, heading = _service_icon_and_heading(selected_title, service_type)
+    if public_library_request:
+        heading = heading.replace("Bibliotecas", "Bibliotecas públicas").replace("Libraries", "Public libraries")
     count_label = "resultado" if len(results) == 1 else "resultados"
     response = f"### {item_icon} **{heading}**\n\n"
     displayed_results = results
@@ -1373,6 +1415,14 @@ def find_nearby_services(
         marker in unicodedata.normalize("NFKD", f"{selected_title} {service_type}").encode("ascii", "ignore").decode("ascii").lower()
         for marker in ("arquitetura da agua", "elementos de agua", "bebedouro", "fontan", "chafariz", "water")
     )
+    if public_library_request:
+        response += (
+            "- ℹ️ **Acesso público:** apenas registos com indicação de rede municipal ou abertura ao público. "
+            "Confirma as condições de inscrição e consulta antes de ir.\n\n"
+            if is_pt else
+            "- ℹ️ **Public access:** only records identifying a municipal network or general public access. "
+            "Confirm registration and consultation requirements before visiting.\n\n"
+        )
     if water_context:
         response += (
             "- ⚠️ **Nota:** estes registos identificam elementos/fontes de água no espaço público; a potabilidade não é confirmada pelos dados disponíveis.\n\n"

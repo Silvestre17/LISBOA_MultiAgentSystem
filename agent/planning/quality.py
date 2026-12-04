@@ -726,16 +726,7 @@ def _query_requests_time_specific_visit(user_message: str) -> bool:
 
 def _matching_evidence_card(title: str, evidence: EvidenceBundle) -> Any | None:
     """Return the evidence card that best matches a rendered block title."""
-    normalized = normalize_text(title)
-    if not normalized:
-        return None
-    for card in evidence.cards:
-        card_title = normalize_text(card.title)
-        if not card_title:
-            continue
-        if normalized == card_title or normalized in card_title or card_title in normalized:
-            return card
-    return None
+    return match_block_to_card(title, evidence)
 
 
 def _evidence_card_is_closed(card: Any) -> bool:
@@ -863,7 +854,18 @@ def match_block_to_card(title: str, evidence: EvidenceBundle) -> Any | None:
         )
         if contained and len(card_title) > best_len:
             best, best_len = card, len(card_title)
-    return best
+    if best is not None:
+        return best
+    # Named searches record the requested spelling beside the canonical title.
+    # This preserves identity when, for example, the source adds "Nacional".
+    found_for = [
+        card for card in evidence.cards
+        if getattr(card, "kind", "") not in {"weather", "transport"}
+        and normalize_text(str((getattr(card, "fields", {}) or {}).get("Found for", ""))) == normalized
+    ]
+    if len(found_for) == 1:
+        return found_for[0]
+    return None
 
 
 def card_matches_kind(card: Any, kind: str) -> bool:
@@ -1361,6 +1363,8 @@ def _short_day_issue(draft: PlanDraft, matched: List[tuple[Any, Any]], evidence:
     a morning or an afternoon should not end hours early. Only raised when
     unused place cards could fill the gap.
     """
+    if getattr(brief, "end_time", ""):
+        return ""
     chosen = {id(card) for _block, card in matched}
     # "2 museums" stays two museums: a type whose count is reached is not suggested.
     full_kinds = [
@@ -1544,6 +1548,20 @@ _WINDOW_BOUNDS = (
 
 def _time_window_issue(draft: PlanDraft, brief: Any) -> str:
     """Return an issue when the stops start outside the part of the day asked for."""
+    for block in draft.blocks:
+        start = _extract_block_start_minutes(block.title)
+        if start is None:
+            continue
+        start_clock = f"{start // 60:02d}:{start % 60:02d}"
+        if (
+            getattr(brief, "start_time", "") and start_clock < brief.start_time
+            or getattr(brief, "end_time", "") and start_clock >= brief.end_time
+        ):
+            return (
+                f'"{strip_block_time(block.title)}" starts at {start_clock}, outside the requested '
+                f"daily window {brief.start_time or '00:00'} to {brief.end_time or '23:59'}; "
+                "keep every day's visits inside those bounds"
+            )
     window = normalize_text(brief.time_window)
     # "2 hours morning" is still a morning; a bare duration matches no bound.
     if not window or re.search(r"full day|dia inteiro|half day|meio dia|sunset|por do sol|fim de tarde|\d+\s*(?:days?|dias?)\b", window):
@@ -1833,6 +1851,18 @@ def unmet_component_notes(draft: PlanDraft, evidence: EvidenceBundle, brief: Any
     existing = normalize_text(" ".join(draft.limitations))
     area = brief.activity_areas[0] if brief.activity_areas else ""
     notes: List[str] = []
+    selected_ids = {id(card) for card in matched}
+    for place in brief.named_places:
+        card = match_block_to_card(place, evidence)
+        name = card.title if card is not None else place
+        if card is not None and id(card) in selected_ids:
+            continue
+        if normalize_text(name) in existing or normalize_text(place) in existing:
+            continue
+        notes.append(
+            f"{name} não entrou no plano; a visita pedida continua por confirmar."
+            if is_pt else f"{name} is missing from the plan; the requested visit remains unconfirmed."
+        )
     for component in brief.components:
         if component.kind == "event":
             # Every card "matches" the event kind; only an event card is one.
@@ -2032,6 +2062,12 @@ def review_plan_draft(draft: PlanDraft, evidence: EvidenceBundle, brief: Any) ->
                 f"the request asks for {count} {kind} stop(s) but the plan has {found}; "
                 f"keep {count} and use other kinds of stops for the rest of the time"
             )
+
+    selected_cards = {id(card) for _block, card in matched}
+    for place in brief.named_places:
+        card = match_block_to_card(place, evidence)
+        if card is not None and id(card) not in selected_cards:
+            repairable.append(f'the user explicitly requested "{place}"; include its card "{card.title}" or explain why it cannot fit')
 
     for component in brief.components:
         detail = normalize_text(component.detail)

@@ -83,7 +83,8 @@ _PT_LANGUAGE_HINTS_RE = re.compile(
     # which langdetect reads as Catalan; words common in venue names are left out.
     r"\b(?:em|restaurantes|peixe|marisco|jantar|almo[cç]o|comer|barat[oa]s?|s[ií]tios?)\b|"
     # Portuguese travel modes ("Saldanha para Oriente de metro"): "metro" alone is shared with English.
-    r"\bde\s+(?:metro|autocarro|comboio|el[eé]trico|barco|t[aá]xi)\b|\ba\s+p[eé]\b",
+    r"\bde\s+(?:metro|autocarro|comboio|el[eé]trico|barco|t[aá]xi)\b|\ba\s+p[eé]\b|"
+    r"\b(?:pontos?\s+de\s+[aá]gua|[aá]gua\s+pot[aá]vel|bebedouros?|fontan[aá]rios?|casas?\s+de\s+banho)\b",
     re.IGNORECASE,
 )
 _STRONG_PT_QUERY_RE = re.compile(
@@ -4867,6 +4868,12 @@ def material_source_ids_for_response(text: str) -> List[str]:
         "",
     )
     source_footer_lower = source_footer.lower()
+    # Operator names in a guide passage describe its subject, not a separate
+    # operator source. Preserve the explicit provenance of guide-only answers.
+    if _source_footer_has_id(source_footer, "lisboa_card_guide") and not re.search(
+        r"https?://", source_footer
+    ):
+        return ["lisboa_card_guide"]
     source_ids: list[str] = []
 
     def add(source_id: str) -> None:
@@ -17487,6 +17494,12 @@ def final_visual_pass(text: str) -> str:
         ),
     )
     text = _strip_redundant_single_line_bus_summary(text)
+    text = re.sub(r"\*\*((?:Apanha em|Sai em):)[ \t]+\*\*[ \t]*", r"**\1** ", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r"(?m)^[ \t]*-\s+\*\*📍\s+(Alternativas próximas|Nearby alternatives)\*\*[ \t]*$",
+        r"#### 📍 **\1**\n",
+        text,
+    )
     text = strip_visitlisboa_from_transport_status_footer(text)
     text = normalize_two_space_child_bullets(text)
     text = repair_orphan_price_tip_lines(text)

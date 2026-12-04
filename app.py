@@ -696,6 +696,7 @@ CSS = f"""
 :root {{
     --primary-yellow: #f6da00;
     --primary-red: #ff4011;
+    --chat-link-color: #9c270e;
     --dark-bg: #1a1a1a;
     --light-bg: #ffffff;
     --gray-50: #f8fafc;
@@ -1003,12 +1004,13 @@ button[kind="secondary"]:hover {{
     font-weight: 700;
 }}
 
-/* Headers in chat */
+/* Keep chat headings close to the text or list below. */
 [data-testid="stChatMessage"] h3 {{
     color: var(--text-main);
     font-weight: 700;
     margin-top: 0.1rem;
     margin-bottom: 0.45rem;
+    padding-bottom: 0.2rem;
     font-size: 1.2rem;
     line-height: 1.2;
 }}
@@ -1041,7 +1043,7 @@ button[kind="secondary"]:hover {{
 [data-testid="stChatMessage"] p a,
 [data-testid="stChatMessage"] li a,
 [data-testid="stChatMessage"] td a {{
-    color: var(--primary-red);
+    color: var(--chat-link-color);
     text-decoration: none;
     font-weight: 600;
     padding: 0.15rem 0.4rem;
@@ -1054,7 +1056,7 @@ button[kind="secondary"]:hover {{
 [data-testid="stChatMessage"] p a:hover,
 [data-testid="stChatMessage"] li a:hover,
 [data-testid="stChatMessage"] td a:hover {{
-    color: var(--primary-red);
+    color: var(--chat-link-color);
     background: rgba(255, 64, 17, 0.16);
     border-bottom-color: var(--primary-red);
     box-shadow: 0 2px 6px rgba(255, 64, 17, 0.2);
@@ -1096,6 +1098,15 @@ button[kind="secondary"]:hover {{
 }}
 [data-testid="stChatMessage"] ul li::before {{
     content: "";
+}}
+@media (max-width: 420px) {{
+    header[data-testid="stHeader"] {{
+        background: var(--light-bg);
+    }}
+    [data-testid="stChatMessage"] ul,
+    [data-testid="stChatMessage"] ul ul {{
+        padding-left: 0.75rem;
+    }}
 }}
 
 /* Welcome Discover CTA */

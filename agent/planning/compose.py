@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import re
 from datetime import date, timedelta
@@ -238,6 +239,32 @@ def _blocks_by_day(draft: PlanDraft) -> List[List[PlanBlock]]:
     return groups
 
 
+def summarize_plan_days(draft: PlanDraft, brief: PlanBrief, language: str) -> PlanDraft:
+    """Describe the actual retained stops on each requested itinerary day."""
+    if brief.days <= 1:
+        return draft
+    visits: Dict[int, List[str]] = {}
+    for block in draft.blocks:
+        visits.setdefault(max(1, block.day), []).append(strip_block_time(block.title))
+    is_pt = language == "pt"
+    complete = set(visits) == set(range(1, brief.days + 1))
+    draft.title = (
+        f"Roteiro de {brief.days} dias" if is_pt else f"{brief.days}-day itinerary"
+    ) if complete else ("Roteiro parcial" if is_pt else "Partial itinerary")
+    draft.direct_answer = ". ".join(
+        (f"No dia {day}, visitas " if is_pt else f"On day {day}, visit ") + ", ".join(names)
+        for day, names in sorted(visits.items())
+    ) + "."
+    for day in sorted(set(range(1, brief.days + 1)) - set(visits)):
+        note = (
+            f"Não consegui confirmar paragens para o dia {day}; essa parte do roteiro continua em falta."
+            if is_pt else f"No stops were confirmed for day {day}; that part of the itinerary is still missing."
+        )
+        if note not in draft.limitations:
+            draft.limitations.append(note)
+    return draft
+
+
 def _block_start_minutes(block: PlanBlock) -> Optional[int]:
     """Return a block's start time in minutes after midnight."""
     match = _BLOCK_TIME_RE.match(block.title or "")
@@ -250,6 +277,76 @@ def _set_block_start(block: PlanBlock, minutes: int) -> None:
     """Rewrite the HH:MM prefix of a block title."""
     clock = f"{minutes // 60:02d}:{minutes % 60:02d}"
     block.title = f"{clock} · {strip_block_time(block.title)}"
+
+
+def preserved_stop_times(conversation_context: str) -> Dict[str, Any]:
+    """Read the earlier per-day appointment times supplied by the graph."""
+    marker = re.search(r"(?m)^PRESERVED_STOP_TIMES_JSON:\s*(\{[^\n]*\})", conversation_context or "")
+    if marker is None:
+        return {}
+    try:
+        times = json.loads(marker.group(1))
+    except (ValueError, TypeError):
+        return {}
+    return times if isinstance(times, dict) else {}
+
+
+def preserve_plan_times(
+    draft: PlanDraft,
+    evidence: EvidenceBundle,
+    conversation_context: str,
+    language: str,
+    *,
+    brief: Optional[PlanBrief] = None,
+    check_changes: bool = False,
+) -> PlanDraft:
+    """Keep requested earlier stop times or report a travel-time conflict.
+
+    Args:
+        draft: Current plan with curated evidence titles.
+        evidence: Cards used to match earlier and current venue names.
+        conversation_context: Earlier times supplied by the conversation resolver.
+        language: Output language.
+        brief: Planning day used to check the earlier appointment's hours.
+        check_changes: Report changed times after the travel feasibility check.
+
+    Returns:
+        The same plan with earlier times restored or conflicts stated.
+    """
+    times = preserved_stop_times(conversation_context)
+    today = lisbon_now().date()
+    first_day = plan_date(brief, today)
+    for block in draft.blocks:
+        day = max(1, block.day)
+        day_times = times.get(str(day))
+        if not isinstance(day_times, dict):
+            continue
+        card = match_block_to_card(block.title, evidence)
+        if card is None:
+            continue
+        clock = next((value for name, value in day_times.items() if match_block_to_card(name, evidence) is card), "")
+        if not isinstance(clock, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", clock):
+            continue
+        minutes = int(clock[:2]) * 60 + int(clock[3:])
+        if not check_changes:
+            hours = hours_for_plan_day(
+                str((card.fields or {}).get("Hours", "")), first_day + timedelta(days=day - 1), today,
+            )
+            if open_at(hours, minutes) is False:
+                continue
+            _set_block_start(block, minutes)
+        elif _block_start_minutes(block) != minutes:
+            day_label = ""
+            if len(times) > 1:
+                day_label = f" no dia {day}" if language == "pt" else f" on day {day}"
+            note = (
+                f"A hora de {card.title}{day_label} mudou em relação às {clock} anteriores para respeitar os horários de abertura, a duração das visitas e a deslocação."
+                if language == "pt" else
+                f"The time for {card.title}{day_label} changed from the earlier {clock} to fit the opening hours, visits and travel."
+            )
+            if note not in draft.limitations:
+                draft.limitations.append(note)
+    return draft
 
 
 def _is_trivial_walk(line: str) -> bool:
@@ -265,7 +362,9 @@ def align_schedule_with_legs(
     *,
     plan_day: date,
     today: date,
+    start_minutes: Optional[int] = None,
     end_minutes: Optional[int] = None,
+    preserved_times: Optional[Dict[str, str]] = None,
     language: str,
 ) -> List[tuple[PlanBlock, str]]:
     """Push stop times later when the stay plus the leg does not fit.
@@ -282,7 +381,9 @@ def align_schedule_with_legs(
         evidence: Evidence cards, for the event and hours checks.
         plan_day: Calendar date of these blocks.
         today: Current Lisbon date (card hours without a weekday are today's).
+        start_minutes: The earliest start requested for each day's visits.
         end_minutes: The user's end time in minutes after midnight, if given.
+        preserved_times: Earlier appointments to retain when a shorter visit fits.
         language: Output language.
 
     Returns:
@@ -291,17 +392,68 @@ def align_schedule_with_legs(
     """
     is_pt = language == "pt"
     late: List[tuple[PlanBlock, str]] = []
-    for block in blocks:
-        start = _block_start_minutes(block)
-        if start is not None and start % 5:
-            _set_block_start(block, int(round(start / 5.0) * 5) % (24 * 60))
+    omitted: set[int] = set()
 
     def add_note(block: PlanBlock, note: str) -> None:
         if note not in block.limitations:
             block.limitations.append(note)
 
+    def fit_end(block: PlanBlock, start: int, is_event: bool) -> None:
+        # A later arrival can shorten a discretionary visit, but not a fixed session.
+        if end_minutes is None:
+            return
+        stay = block.stay_minutes or DEFAULT_STAY_MINUTES.get(block.kind, 45)
+        available = end_minutes - start
+        if available >= stay:
+            return
+        name = strip_block_time(block.title)
+        end_clock = f"{end_minutes // 60:02d}:{end_minutes % 60:02d}"
+        if available >= _SHORT_VISIT_MINUTES and not is_event:
+            block.stay_minutes = available
+            add_note(
+                block,
+                f"Termina esta visita até às {end_clock}, dentro do horário pedido." if is_pt
+                else f"Finish this visit by {end_clock}, within the requested time window.",
+            )
+        else:
+            omitted.add(id(block))
+            late.append((
+                block,
+                f"{name} ficou fora do plano porque não cabe antes das {end_clock} que indicaste." if is_pt
+                else f"{name} was left out because it does not fit before the {end_clock} you requested.",
+            ))
+
+    for block in blocks:
+        start = _block_start_minutes(block)
+        if start is None:
+            continue
+        card = match_block_to_card(block.title, evidence)
+        is_event = block.kind == "event" or getattr(card, "kind", "") == "event"
+        clock = f"{start // 60:02d}:{start % 60:02d}"
+        if not is_event and start % 5 and not any(
+            time == clock and match_block_to_card(name, evidence) is card
+            for name, time in (preserved_times or {}).items()
+        ):
+            start = int(round(start / 5.0) * 5) % (24 * 60)
+            _set_block_start(block, start)
+        if start_minutes is not None and start < start_minutes:
+            if is_event:
+                name = strip_block_time(block.title)
+                late.append((
+                    block,
+                    f"{name} começa às {clock}, antes do início que pediste."
+                    if is_pt else f"{name} starts at {clock}, before your requested window.",
+                ))
+                omitted.add(id(block))
+                continue
+            _set_block_start(block, start_minutes)
+            start = start_minutes
+        fit_end(block, start, is_event)
+
     for index in range(1, len(blocks)):
         previous, current = blocks[index - 1], blocks[index]
+        if id(previous) in omitted or id(current) in omitted:
+            continue
         previous_start = _block_start_minutes(previous)
         current_start = _block_start_minutes(current)
         if previous_start is None or current_start is None:
@@ -311,6 +463,26 @@ def align_schedule_with_legs(
         travel = leg_minutes[index - 1] if index - 1 < len(leg_minutes) and leg_minutes[index - 1] else 0
         earliest = int(math.ceil((previous_start + stay + travel) / 5.0) * 5)
         if current_start >= earliest or earliest >= 24 * 60:
+            continue
+        earlier_clock = next(
+            (clock for name, clock in (preserved_times or {}).items()
+             if match_block_to_card(name, evidence) is card), "",
+        )
+        previous_card = match_block_to_card(previous.title, evidence)
+        available_stay = current_start - previous_start - travel
+        if (
+            earlier_clock == f"{current_start // 60:02d}:{current_start % 60:02d}"
+            and previous.kind != "event"
+            and getattr(previous_card, "kind", "") != "event"
+            and available_stay >= _SHORT_VISIT_MINUTES
+        ):
+            previous.stay_minutes = available_stay
+            add_note(
+                previous,
+                f"Limita esta visita a {available_stay} min para manter a paragem seguinte às {earlier_clock}."
+                if is_pt else
+                f"Limit this visit to {available_stay} min to keep the next stop at {earlier_clock}.",
+            )
             continue
         if getattr(card, "kind", "") == "event" or current.kind == "event":
             # The event keeps its time, so the stop before it has to be shorter.
@@ -325,6 +497,7 @@ def align_schedule_with_legs(
         raw_hours = str((getattr(card, "fields", {}) or {}).get("Hours", "")) if card is not None else ""
         name = strip_block_time(current.title)
         if open_at(hours_for_plan_day(raw_hours, plan_day, today), earliest) is False:
+            omitted.add(id(current))
             add_note(
                 current,
                 "A esta hora pode já estar fechado; confirma o horário." if is_pt
@@ -335,22 +508,13 @@ def align_schedule_with_legs(
                 f"{name} ficou fora do plano: com as deslocações, chegarias depois de fechar." if is_pt
                 else f"{name} was left out: with the travel time, you would arrive after it closes.",
             ))
-        elif end_minutes is not None and earliest >= end_minutes:
-            end_clock = f"{end_minutes // 60:02d}:{end_minutes % 60:02d}"
-            add_note(
-                current,
-                f"Com as deslocações, esta paragem começa depois das {end_clock} que indicaste; retira-a se não tiveres tempo."
-                if is_pt
-                else f"With the travel time, this stop starts after the {end_clock} you gave; skip it if you run out of time.",
-            )
-            late.append((
-                current,
-                f"{name} ficou fora do plano: com as deslocações, começaria depois das {end_clock} que indicaste." if is_pt
-                else f"{name} was left out: with the travel time, it would start after the {end_clock} you gave.",
-            ))
+        else:
+            fit_end(current, earliest, is_event=False)
 
     # A museum reached at 16:30 that closes at 17:00 leaves half a visit.
     for block in blocks:
+        if id(block) in omitted:
+            continue
         start = _block_start_minutes(block)
         card = match_block_to_card(block.title, evidence)
         if start is None or card is None or block.kind == "event" or getattr(card, "kind", "") == "event":
@@ -486,6 +650,7 @@ def resolve_plan_legs(
     *,
     meals_moved: bool = False,
     late_dropped: bool = False,
+    conversation_context: str = "",
 ) -> PlanDraft:
     """Add the movement between the chosen stops, as confirmed by the Transport worker.
 
@@ -508,6 +673,7 @@ def resolve_plan_legs(
             before it (the legs are then resolved once more, not again).
         late_dropped: Whether stops pushed past their closing or the end
             time were already left out (likewise resolved only once more).
+        conversation_context: Earlier per-day appointments to preserve when feasible.
 
     Returns:
         The same draft with its movement lines merged.
@@ -542,13 +708,10 @@ def resolve_plan_legs(
     if not requests:
         # No start point and one stop: nothing to move between, so a model
         # line about an unconfirmed leg describes a leg that does not exist.
-        draft.movement_logic = [
-            line for line in draft.movement_logic if not _NOT_CONFIRMED_RE.search(normalize_text(line))
-        ]
-        return draft
+        draft.movement_logic = []
 
     try:
-        lines = list(resolver(requests, language=language, mode=brief.transport_mode) or [])
+        lines = list(resolver(requests, language=language, mode=brief.transport_mode) or []) if requests else []
     except Exception:
         return draft
     lines += [""] * (len(requests) - len(lines))
@@ -588,6 +751,10 @@ def resolve_plan_legs(
     today = lisbon_now().date()
     first_day = plan_date(brief, today)
     end_minutes = None
+    start_minutes = None
+    if brief.start_time:
+        hour, minute = (int(part) for part in brief.start_time.split(":"))
+        start_minutes = hour * 60 + minute
     if brief.end_time:
         hour, minute = (int(part) for part in brief.end_time.split(":"))
         end_minutes = hour * 60 + minute
@@ -597,6 +764,7 @@ def resolve_plan_legs(
     if day_groups and model_first_line in movement and first_day == today:
         _start_after_origin_trip(day_groups[0], model_first_line, last_mile)
     late: List[tuple[PlanBlock, str]] = []
+    preserved_times = preserved_stop_times(conversation_context)
     for day_index, blocks in enumerate(day_groups):
         day_number = max(1, int(getattr(blocks[0], "day", 0) or 1))
         late += align_schedule_with_legs(
@@ -605,7 +773,9 @@ def resolve_plan_legs(
             evidence,
             plan_day=first_day + timedelta(days=day_number - 1),
             today=today,
-            end_minutes=end_minutes if len(day_groups) == 1 else None,
+            start_minutes=start_minutes,
+            end_minutes=end_minutes,
+            preserved_times=preserved_times.get(str(day_number), {}),
             language=language,
         )
 
@@ -622,7 +792,10 @@ def resolve_plan_legs(
             draft.blocks[i], draft.blocks[j] = meal, stop
             if stop_start is not None:
                 _set_block_start(meal, stop_start)
-        return resolve_plan_legs(draft, evidence, brief, resolver, language, meals_moved=True, late_dropped=late_dropped)
+        return resolve_plan_legs(
+            draft, evidence, brief, resolver, language, meals_moved=True, late_dropped=late_dropped,
+            conversation_context=conversation_context,
+        )
     if late and not late_dropped:
         # A stop the real travel times push past its closing or the user's end
         # time is left out, and the legs are worked out again without it.
@@ -640,7 +813,10 @@ def resolve_plan_legs(
             language,
         )
         draft.limitations.extend(note for _block, note in late if note not in draft.limitations)
-        return resolve_plan_legs(draft, evidence, brief, resolver, language, meals_moved=meals_moved, late_dropped=True)
+        return resolve_plan_legs(
+            draft, evidence, brief, resolver, language, meals_moved=meals_moved, late_dropped=True,
+            conversation_context=conversation_context,
+        )
 
     _drop_stale_mode_notes(draft)
     if unresolved_return:
@@ -1158,7 +1334,7 @@ def forget_dropped_stops(
 
     draft.tips = [tip for tip in draft.tips if not mentions_dropped(tip)]
     draft.limitations = [item for item in draft.limitations if not mentions_dropped(item)]
-    if mentions_dropped(draft.direct_answer):
+    if dropped:
         # Rewritten like the planner's own direct answers: where, from when, which stops.
         names = [strip_block_time(block.title) for block in draft.blocks]
         listed = ", ".join(names[:-1]) + (" e " if language == "pt" else " and ") + names[-1] if len(names) > 1 else names[0]

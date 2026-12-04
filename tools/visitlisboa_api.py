@@ -24,7 +24,6 @@
 # Required libraries:
 # pip install langchain-core langchain-chroma langchain-huggingface
 
-import contextlib
 import json
 import logging
 import math
@@ -101,6 +100,59 @@ _LISBON_POSTAL_PREFIX_COORDS: Dict[str, Tuple[float, float]] = {
 # Date Parsing Utilities
 # ==========================================================================
 
+_EVENT_MONTH_NUMBERS = {
+    'january': 1, 'janeiro': 1, 'jan': 1,
+    'february': 2, 'fevereiro': 2, 'feb': 2, 'fev': 2,
+    'march': 3, 'março': 3, 'marco': 3, 'mar': 3,
+    'april': 4, 'abril': 4, 'apr': 4, 'abr': 4,
+    'may': 5, 'maio': 5, 'mai': 5,
+    'june': 6, 'junho': 6, 'jun': 6,
+    'july': 7, 'julho': 7, 'jul': 7,
+    'august': 8, 'agosto': 8, 'aug': 8, 'ago': 8,
+    'september': 9, 'setembro': 9, 'sep': 9, 'set': 9,
+    'october': 10, 'outubro': 10, 'oct': 10, 'out': 10,
+    'november': 11, 'novembro': 11, 'nov': 11,
+    'december': 12, 'dezembro': 12, 'dec': 12, 'dez': 12,
+}
+_EVENT_NAMED_DATE_PATTERN = re.compile(
+    r"\b(?P<day>\d{1,2})\s+(?:de\s+)?(?P<month>"
+    + "|".join(_EVENT_MONTH_NUMBERS)
+    + r")\b(?:\s+(?:de\s+)?(?P<year>(?:19|20)\d{2})\b)?",
+    re.IGNORECASE,
+)
+
+
+def _parse_explicit_event_date(value: str) -> Optional[datetime]:
+    """Parse one calendar date, retaining an explicitly provided year.
+
+    Args:
+        value: ISO, day/month/year, or Portuguese/English day-month text.
+
+    Returns:
+        Calendar midnight, or None for an unsupported or invalid date.
+    """
+    for pattern in ('%Y-%m-%d', '%d/%m/%Y'):
+        try:
+            return datetime.strptime(value.strip(), pattern)
+        except ValueError:
+            pass
+    match = _EVENT_NAMED_DATE_PATTERN.fullmatch(value.strip())
+    if not match:
+        return None
+    today = lisbon_now()
+    try:
+        parsed = datetime(
+            int(match.group('year') or today.year),
+            _EVENT_MONTH_NUMBERS[match.group('month').lower()],
+            int(match.group('day')),
+        )
+        if not match.group('year') and parsed.date() < today.date():
+            parsed = parsed.replace(year=parsed.year + 1)
+        return parsed
+    except ValueError:
+        return None
+
+
 def parse_date_range(date_query: Optional[str]) -> Tuple[Optional[datetime], Optional[datetime]]:
     """
     Parses natural language date queries into date range.
@@ -113,6 +165,12 @@ def parse_date_range(date_query: Optional[str]) -> Tuple[Optional[datetime], Opt
         Tuple of (start_date, end_date) or (None, None) if no date filter.
     """
     if not date_query:
+        return None, None
+
+    explicit_date = _parse_explicit_event_date(date_query)
+    if explicit_date:
+        return explicit_date, explicit_date + timedelta(days=1)
+    if _EVENT_NAMED_DATE_PATTERN.fullmatch(date_query.strip()):
         return None, None
 
     date_query = re.sub(r"[_-]+", " ", date_query.lower().strip())
@@ -136,7 +194,7 @@ def parse_date_range(date_query: Optional[str]) -> Tuple[Optional[datetime], Opt
             return start, start + timedelta(days=1)
 
     # Handle specific keywords
-    if date_query in ['today', 'hoje']:
+    if date_query in ['today', 'hoje', 'hj']:
         return today, today + timedelta(days=1)
 
     elif date_query in ['tomorrow', 'amanhã', 'amanha']:
@@ -171,7 +229,7 @@ def parse_date_range(date_query: Optional[str]) -> Tuple[Optional[datetime], Opt
             start = today
         else:
             start = today + timedelta(days=days_until_saturday)
-        end = start + timedelta(days=2)  # Through Sunday
+        end = start + timedelta(days=1 if today.weekday() == 6 else 2)
         return start, end
 
     elif date_query in ['this month', 'este mês', 'este mes']:
@@ -206,23 +264,8 @@ def parse_date_range(date_query: Optional[str]) -> Tuple[Optional[datetime], Opt
         return start, end
 
     # Handle month names
-    month_names = {
-        'january': 1, 'janeiro': 1, 'jan': 1,
-        'february': 2, 'fevereiro': 2, 'feb': 2, 'fev': 2,
-        'march': 3, 'março': 3, 'marco': 3, 'mar': 3,
-        'april': 4, 'abril': 4, 'apr': 4, 'abr': 4,
-        'may': 5, 'maio': 5, 'mai': 5,
-        'june': 6, 'junho': 6, 'jun': 6,
-        'july': 7, 'julho': 7, 'jul': 7,
-        'august': 8, 'agosto': 8, 'aug': 8, 'ago': 8,
-        'september': 9, 'setembro': 9, 'sep': 9, 'set': 9,
-        'october': 10, 'outubro': 10, 'oct': 10, 'out': 10,
-        'november': 11, 'novembro': 11, 'nov': 11,
-        'december': 12, 'dezembro': 12, 'dec': 12, 'dez': 12,
-    }
-
-    for month_name, month_num in month_names.items():
-        if month_name in date_query:
+    for month_name, month_num in _EVENT_MONTH_NUMBERS.items():
+        if re.search(rf"\b{re.escape(month_name)}\b", date_query):
             year = today.year
             # If month already passed, assume next year
             if month_num < today.month:
@@ -270,35 +313,196 @@ def get_event_dates(event: Dict) -> List[datetime]:
         List of datetime objects for this event.
     """
     dates = []
-    event_dates = event.get('dates', [])
-
-    for date_entry in event_dates:
-        date_info = date_entry.get('date', {})
-        iso_date = date_info.get('datetime_iso')
-
-        if iso_date:
-            try:
-                dt = datetime.strptime(iso_date, '%Y-%m-%d')
-                dates.append(dt)
-            except ValueError:
-                continue
-
-        # Handle date ranges
-        if date_entry.get('type') == 'range':
-            start_info = date_entry.get('start', {})
-            end_info = date_entry.get('end', {})
-
-            start_iso = start_info.get('datetime_iso')
-            end_iso = end_info.get('datetime_iso')
-
-            if start_iso:
-                with contextlib.suppress(ValueError):
-                    dates.append(datetime.strptime(start_iso, '%Y-%m-%d'))
-            if end_iso:
-                with contextlib.suppress(ValueError):
-                    dates.append(datetime.strptime(end_iso, '%Y-%m-%d'))
-
+    for date_entry in event.get('dates') or []:
+        start, end = _event_date_entry_window(date_entry)
+        if start and end:
+            dates.append(start)
+            if end - start > timedelta(days=1):
+                dates.append(end - timedelta(days=1))
     return dates
+
+
+_EVENT_WEEKDAY_ALIASES = (
+    ('monday', 'segunda', 'mon'),
+    ('tuesday', 'terca', 'tue'),
+    ('wednesday', 'quarta', 'wed'),
+    ('thursday', 'quinta', 'thu'),
+    ('friday', 'sexta', 'fri'),
+    ('saturday', 'sabado', 'sat'),
+    ('sunday', 'domingo', 'sun'),
+)
+_EVENT_WEEKDAY_INDEX = {
+    alias: weekday for weekday, aliases in enumerate(_EVENT_WEEKDAY_ALIASES) for alias in aliases
+}
+_EVENT_WEEKDAY_NAME = '|'.join(_EVENT_WEEKDAY_INDEX)
+_EVENT_WEEKDAY_RANGE = re.compile(
+    rf"\b({_EVENT_WEEKDAY_NAME})(?:\s+feira)?\s*(?:to|a|ate|[-–])\s*({_EVENT_WEEKDAY_NAME})\b"
+)
+_EVENT_MONTHLY_ORDINALS = {
+    'first': 1, 'primeiro': 1, 'primeira': 1,
+    'second': 2, 'segundo': 2, 'segunda': 2,
+    'third': 3, 'terceiro': 3, 'terceira': 3,
+    'fourth': 4, 'quarto': 4, 'quarta': 4,
+    'fifth': 5, 'quinto': 5, 'quinta': 5,
+    'last': -1, 'ultimo': -1, 'ultima': -1,
+}
+_EVENT_MONTHLY_ORDINAL_PATTERN = re.compile(
+    r'\b(' + '|'.join(_EVENT_MONTHLY_ORDINALS) + r')\s+('
+    + _EVENT_WEEKDAY_NAME
+    + r')(?:\s+feira)?\s+(?:of\s+(?:(?:the|each|every)\s+)?month|'
+    r'de\s+(?:(?:cada|todo\s+o)\s+)?mes)\b'
+)
+
+
+def _normalize_event_schedule_note(note: Any) -> str:
+    """Normalize source weekday spelling without changing schedule meaning."""
+    text = unicodedata.normalize('NFKD', str(note).replace('–', '-')).encode('ascii', 'ignore').decode().lower()
+    text = text.replace('-feira', ' feira')
+    text = re.sub(r'\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|sabado|domingo)s\b', r'\1', text)
+    return re.sub(r'\b(segund|terc|quart|quint|sext)as\s+feiras\b', r'\1a feira', text)
+
+
+def _event_monthly_weekday_rules(event: Dict[str, Any]) -> Optional[list[tuple[int, int]]]:
+    """Read explicit ordinal weekdays of a month from the source schedule.
+
+    Returns:
+        Weekday/ordinal pairs, an empty list for an unsupported monthly rule,
+        or None when no monthly ordinal restriction was given.
+    """
+    notes = event.get('schedule_notes') or []
+    if isinstance(notes, str):
+        notes = [notes]
+    rules: list[tuple[int, int]] = []
+    for note in notes:
+        normalized = _normalize_event_schedule_note(note)
+        matches = list(_EVENT_MONTHLY_ORDINAL_PATTERN.finditer(normalized))
+        if matches:
+            rules.extend((_EVENT_WEEKDAY_INDEX[m.group(2)], _EVENT_MONTHLY_ORDINALS[m.group(1)]) for m in matches)
+        elif re.search(r'\b(?:month|monthly|mes|mensal)\b', normalized) and re.search(
+            rf'\b(?:{_EVENT_WEEKDAY_NAME})\b', normalized,
+        ):
+            return []
+    return rules or None
+
+
+def _event_schedule_weekdays(event: Dict[str, Any]) -> Optional[set[int]]:
+    """Read explicit weekly schedules without inferring dates from prose.
+
+    Args:
+        event: Event with scraped schedule notes.
+
+    Returns:
+        Operating weekdays, or None when no explicit weekly rule is available.
+    """
+    days: set[int] = set()
+    closed_days: set[int] = set()
+    weekly_rule_found = False
+    notes = event.get('schedule_notes') or []
+    if isinstance(notes, str):
+        notes = [notes]
+    for note in notes:
+        normalized = _normalize_event_schedule_note(note)
+        closed = re.search(rf"\b(?:closed|encerrad[oa]|fechad[oa])\s+(?:on\s+|a\s+)?({_EVENT_WEEKDAY_NAME})\b", normalized)
+        if closed:
+            closed_days.add(_EVENT_WEEKDAY_INDEX[closed.group(1)])
+            normalized = normalized[:closed.start()]
+        if re.search(r'\b(?:every day|daily|diariamente|todos os dias)\b', normalized):
+            days.update(range(7))
+            weekly_rule_found = True
+            continue
+        ranges = list(_EVENT_WEEKDAY_RANGE.finditer(normalized))
+        repeating = bool(re.search(r'\b(?:every|weekly|todas as|todos os|semanalmente)\b', normalized))
+        named_days = {
+            _EVENT_WEEKDAY_INDEX[match.group(0)]
+            for match in re.finditer(rf"\b(?:{_EVENT_WEEKDAY_NAME})\b", normalized)
+        }
+        if not ranges and (not repeating or not named_days):
+            continue
+        weekly_rule_found = True
+        for match in ranges:
+            first = _EVENT_WEEKDAY_INDEX[match.group(1)]
+            last = _EVENT_WEEKDAY_INDEX[match.group(2)]
+            days.update((first + step) % 7 for step in range((last - first) % 7 + 1))
+        days.update(named_days)
+    if weekly_rule_found:
+        return days - closed_days
+    if closed_days:
+        return set(range(7)) - closed_days
+    return None
+
+
+def _event_overlaps_date_window(
+    event: Dict[str, Any],
+    start_date: Optional[datetime],
+    end_date: Optional[datetime],
+) -> bool:
+    """Check real occurrence windows, including known weekly restrictions.
+
+    Args:
+        event: Event with single dates or inclusive date ranges.
+        start_date: Inclusive query boundary.
+        end_date: Exclusive query boundary.
+
+    Returns:
+        Whether at least one supported occurrence overlaps the query window.
+    """
+    weekdays = _event_schedule_weekdays(event)
+    monthly_rules = _event_monthly_weekday_rules(event)
+    for entry in event.get('dates') or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_start, entry_end = _event_date_entry_window(entry)
+        if not entry_start or not entry_end:
+            continue
+        first = max(entry_start, start_date or datetime.min)
+        last = min(entry_end, end_date or datetime.max)
+        if first >= last:
+            continue
+        if monthly_rules is not None:
+            for step in range((last - first).days):
+                candidate = first + timedelta(days=step)
+                if weekdays is not None and candidate.weekday() not in weekdays:
+                    continue
+                if any(
+                    candidate.weekday() == weekday and (
+                        (candidate.day - 1) // 7 + 1 == ordinal
+                        or ordinal == -1 and (candidate + timedelta(days=7)).month != candidate.month
+                    ) for weekday, ordinal in monthly_rules
+                ):
+                    return True
+            continue
+        if weekdays is None:
+            return True
+        if any((first + timedelta(days=step)).weekday() in weekdays for step in range(min(7, (last - first).days))):
+            return True
+    return False
+
+
+def _event_is_single_day(event: Dict[str, Any]) -> bool:
+    """Require a complete one-day programme and no known weekly recurrence.
+
+    Args:
+        event: Original event record, before any display date selection.
+
+    Returns:
+        Whether every valid programme date confirms the same single day.
+    """
+    entries = event.get('dates') or []
+    if not entries or _event_schedule_weekdays(event) is not None or _event_monthly_weekday_rules(event) is not None:
+        return False
+    unique_days: set[datetime] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get('type') not in {'single', 'range'}:
+            return False
+        if entry.get('type') == 'range':
+            end_info = entry.get('end')
+            if not isinstance(end_info, dict) or not end_info.get('datetime_iso'):
+                return False
+        start, end = _event_date_entry_window(entry)
+        if not start or not end or end - start != timedelta(days=1):
+            return False
+        unique_days.add(start)
+    return len(unique_days) == 1
 
 
 def filter_events_by_date(
@@ -320,24 +524,7 @@ def filter_events_by_date(
     if not start_date and not end_date:
         return events
 
-    filtered = []
-    for event in events:
-        event_dates = get_event_dates(event)
-
-        if not event_dates:
-            continue  # Skip events without dates
-
-        # Check if any event date falls within range
-        for dt in event_dates:
-            in_range = True
-            if start_date and dt < start_date:
-                in_range = False
-            if end_date and dt >= end_date:
-                in_range = False
-
-            if in_range:
-                filtered.append(event)
-                break  # Don't add same event multiple times
+    filtered = [event for event in events if _event_overlaps_date_window(event, start_date, end_date)]
 
     # Sort by earliest date
     def get_earliest_date(e):
@@ -409,7 +596,7 @@ def calculate_temporal_relevance_score(
 
     # 1. Duration penalty: Short events are more valuable for tourists
     #    Single day: +30, 2-3 days: +20, 1 week: +10, 1 month: 0, >3 months: -20
-    if duration == 1:
+    if duration == 1 and _event_is_single_day(event):
         score += 30.0  # Single-day concert/performance
     elif duration <= 3:
         score += 20.0  # Weekend event
@@ -469,8 +656,10 @@ def _event_date_entry_window(date_entry: Dict) -> Tuple[Optional[datetime], Opti
             return None, None
         start = datetime.strptime(start_iso, '%Y-%m-%d')
         end = datetime.strptime(end_iso, '%Y-%m-%d') if end_iso else start
+        if end < start:
+            return None, None
         return start, end + timedelta(days=1)
-    except (TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         return None, None
 
 
@@ -497,8 +686,7 @@ def _select_event_date_entries_for_display(
             entry_start, entry_end = _event_date_entry_window(entry)
             if entry_start and entry_end and entry_start < window_end and entry_end > window_start:
                 matching_entries.append(entry)
-        if matching_entries:
-            return matching_entries
+        return matching_entries
 
     today = lisbon_now().replace(hour=0, minute=0, second=0, microsecond=0)
     future_entries: List[Dict] = []
@@ -525,7 +713,7 @@ def format_event_dates(
     for date_entry in display_dates[:3]:  # Show max 3 dates
         if date_entry.get('type') == 'single':
             date_info = date_entry.get('date', {})
-            display = date_info.get('display_text', '')
+            display = date_info.get('display_text', '') or date_info.get('datetime_iso', '')
             time = date_info.get('time', '')
             if display:
                 display = _localize_event_date_text(display, language=language)
@@ -535,8 +723,10 @@ def format_event_dates(
                 else:
                     formatted.append(display)
         elif date_entry.get('type') == 'range':
-            start = date_entry.get('start', {}).get('display_text', '')
-            end = date_entry.get('end', {}).get('display_text', '')
+            start_info = date_entry.get('start', {})
+            end_info = date_entry.get('end', {})
+            start = start_info.get('display_text', '') or start_info.get('datetime_iso', '')
+            end = end_info.get('display_text', '') or end_info.get('datetime_iso', '')
             if start and end:
                 start = _localize_event_date_text(start, language=language)
                 end = _localize_event_date_text(end, language=language)
@@ -640,6 +830,11 @@ def _localize_event_title(title: Optional[str], language: str = "en") -> str:
 
 def _localize_event_date_text(value: str, language: str = "en") -> str:
     """Translate simple English VisitLisboa date snippets to PT-PT."""
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', value or ''):
+        try:
+            value = datetime.strptime(value, '%Y-%m-%d').strftime('%d %b, %Y')
+        except ValueError:
+            return value
     if language != "pt" or not value:
         return value
 
@@ -1368,16 +1563,28 @@ def _localize_visitlisboa_schedule_text(value: Any, language: str = "en") -> str
     if not text or language != "pt":
         return text
 
+    # Keep the operational schedule when it is followed by promotional prose.
+    text = re.split(r",\s*visitors\s+can\s+also\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
+
+    def localize_clock(match: re.Match[str]) -> str:
+        """Convert an unambiguous English clock to the Portuguese 24-hour form."""
+        hour = int(match.group(1)) % 12
+        if match.group(3).lower() == "pm":
+            hour += 12
+        return f"{hour:02d}:{match.group(2) or '00'}"
+
+    text = re.sub(r"\b(1[0-2]|[1-9])(?::([0-5]\d))?\s*(am|pm)\b", localize_clock, text, flags=re.IGNORECASE)
+
     replacements = [
         (r"\bToday\b", "Hoje"),
         (r"\bClosed\b", "Fechado"),
-        (r"\bSunday\b", "Domingo"),
-        (r"\bMonday\b", "Segunda-feira"),
-        (r"\bTuesday\b", "Terça-feira"),
-        (r"\bWednesday\b", "Quarta-feira"),
-        (r"\bThursday\b", "Quinta-feira"),
-        (r"\bFriday\b", "Sexta-feira"),
-        (r"\bSaturday\b", "Sábado"),
+        (r"\bSundays?\b", "Domingo"),
+        (r"\bMondays?\b", "Segunda-feira"),
+        (r"\bTuesdays?\b", "Terça-feira"),
+        (r"\bWednesdays?\b", "Quarta-feira"),
+        (r"\bThursdays?\b", "Quinta-feira"),
+        (r"\bFridays?\b", "Sexta-feira"),
+        (r"\bSaturdays?\b", "Sábado"),
         (r"\bTUE\b", "TER"),
         (r"\bWED\b", "QUA"),
         (r"\bTHU\b", "QUI"),
@@ -1385,6 +1592,17 @@ def _localize_visitlisboa_schedule_text(value: Any, language: str = "en") -> str
         (r"\bSAT\b", "SÁB"),
         (r"\bSUN\b", "DOM"),
         (r"\bMON\b", "SEG"),
+        (r"\bAdmission\s+to\s+this\s+room\s+is\s+every\s+(\d+)\s+minutes\b", r"Entrada nesta sala a cada \1 minutos"),
+        (r"\b(\d+)\s+persons\s+per\s+slot\b", r"\1 pessoas por sessão"),
+        (r"\bLast\s+entry\s+at\b", "Última entrada às"),
+        (r"\bPerformances?\b", "Sessões"),
+        (r"\bAge\s+rating\b", "Classificação etária"),
+        (r"\bat\s+(?=\d{1,2}:\d{2}\b)", "às "),
+        (r"\bEvery\s+", ""),
+        (r"\bFrom\b", "das"),
+        (r"\buntil\b", "até às"),
+        (r"\bon\s+(?=(?:Domingo|Segunda-feira|Terça-feira|Quarta-feira|Quinta-feira|Sexta-feira|Sábado)\b)", ""),
+        (r"\band\b", "e"),
         (r"\bto\b", "a"),
     ]
     localized = text
@@ -1397,6 +1615,7 @@ def _localize_visitlisboa_schedule_text(value: Any, language: str = "en") -> str
         r"\bat\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)\b",
         r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
         r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december)\b",
+        r"\b(?:admission|persons?|minutes?|last entry|visitors|entertainment|programme)\b",
     ]
     if any(re.search(pattern, localized, flags=re.IGNORECASE) for pattern in residual_english_markers):
         return ""
@@ -1421,6 +1640,8 @@ def _localize_place_feature_text(value: Any, language: str = "en") -> str:
         "International": "Internacional",
         "Vegetarian": "Opções vegetarianas",
         "Paid Parking": "Estacionamento pago",
+        "Parking": "Estacionamento",
+        "Italian": "Cozinha italiana",
         "Sea or River view": "Vista mar/rio",
         "Wi-Fi": "Wi-Fi",
     }
@@ -1628,8 +1849,17 @@ def _summarize_event_description(text: Optional[str], max_chars: int = 210) -> s
     return selected.strip()
 
 
-def _format_event_duration_label(duration: int, language: str = "en") -> str:
+def _format_event_duration_label(duration: int, language: str = "en", event: Optional[Dict[str, Any]] = None) -> str:
     """Formats how long an event runs (its programme, not one session)."""
+    if event:
+        if _event_schedule_weekdays(event) is not None or _event_monthly_weekday_rules(event) is not None:
+            return "🔁 Evento recorrente" if language == "pt" else "🔁 Recurring event"
+        if len(set(get_event_dates(event))) > 1 and all(
+            isinstance(entry, dict) and entry.get('type') == 'single' for entry in event.get('dates', [])
+        ):
+            return "🔁 Sessões em várias datas" if language == "pt" else "🔁 Sessions on multiple dates"
+        if duration == 1 and not _event_is_single_day(event):
+            return "Duração por confirmar" if language == "pt" else "Programme duration unconfirmed"
     # A programme of 344 days is a recurring show; say how long it is on.
     months = max(1, round(duration / 30))
     if language == "pt":
@@ -2349,9 +2579,27 @@ _EVENT_NAMED_ENTITY_HINTS = {
 }
 
 
+def _strip_event_query_calendar_dates(query: str) -> str:
+    """Remove calendar constraints before scoring event names or themes."""
+    query = _EVENT_NAMED_DATE_PATTERN.sub(' ', query)
+    return re.sub(r'\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b', ' ', query)
+
+
 def _extract_specific_event_lookup_phrase(query: Optional[str]) -> Optional[str]:
     """Extracts a specific event name from a natural-language query when present."""
     query = without_weekday_feira(query)
+    normalized_query = _normalize_lookup_text(query)
+    if not _QUOTED_LOOKUP_PATTERN.search(query or '') and re.search(
+        r'\b(?:eventos?|events?)\s+(?:que\s+|cuja\s+|that\s+|whose\s+|com\s+duracao\s+)',
+        normalized_query,
+    ) and re.search(
+        r'\b(?:sejam?|durem?|duracao|terminem?|only|last|duration|just)\b', normalized_query,
+    ) and not re.search(r'\b(?:chamad[oa]s?|intitulad[oa]s?|named|called)\b', normalized_query):
+        return None
+    if not _QUOTED_LOOKUP_PATTERN.search(query or '') and not re.search(
+        r'\b(?:chamad[oa]s?|intitulad[oa]s?|named|called)\b', normalized_query,
+    ):
+        query = _strip_event_query_calendar_dates(query or '')
     prefixed = _extract_prefixed_lookup_phrase(
         query,
         noise_tokens=_EVENT_SPECIFIC_LOOKUP_NOISE_TOKENS,
@@ -2511,6 +2759,8 @@ _EVENT_GENERIC_QUERY_TERMS = {
     'there', 'happening', 'temos', 'have', 'local', 'locais',
     'tell', 'about', 'details', 'detail', 'information', 'info', 'specific',
     'sobre', 'diz', 'fala', 'me', 'more', 'please', 'year', 'ano',
+    'hoje', 'hj', 'amanha', 'today', 'tomorrow', 'only', 'just',
+    'seja', 'sejam', 'cuja', 'duracao', 'durem', 'mesmo', 'tenho',
 }
 
 _EVENT_QUERY_SYNONYMS = {
@@ -2559,7 +2809,7 @@ def _expand_event_query_tokens(query: Optional[str]) -> List[str]:
     if not query:
         return []
 
-    normalized_query = _normalize_lookup_text(query)
+    normalized_query = _normalize_lookup_text(_strip_event_query_calendar_dates(query))
     normalized_query = re.sub(r"\bmusica\s+ao\s+vivo\b", "live music", normalized_query)
     normalized_query = re.sub(r"\bao\s+vivo\b", "live", normalized_query)
     original_tokens = [token for token in re.findall(r"[a-z0-9]+", normalized_query) if len(token) >= 3]
@@ -3083,6 +3333,8 @@ _GENERIC_PLACE_QUERY_TOKENS = {
     "tomorrow", "tonight", "now", "hoje", "amanhã", "amanha", "agora", "tarde",
     "manhã", "manha", "fim-de-semana", "fim de semana", "weekend", "morning",
     "afternoon",
+    "que", "posso", "podemos", "pode", "podes", "visitar", "can", "could",
+    "miradouro", "miradouros", "ha", "há", "there",
 }
 
 _SPECIFIC_PLACE_LOOKUP_TYPE_TOKENS = {
@@ -3905,7 +4157,12 @@ def _score_restaurant_preference_result(
     accessible = bool(_RESTAURANT_ACCESSIBILITY_EVIDENCE_RE.search(lookup_text))
     vegetarian = bool(_RESTAURANT_VEGETARIAN_EVIDENCE_RE.search(lookup_text))
     asian = bool(_RESTAURANT_ASIAN_EVIDENCE_RE.search(lookup_text))
-    seafood = bool(_RESTAURANT_SEAFOOD_EVIDENCE_RE.search(lookup_text))
+    # Decorative animals (for example a garden pond) are not menu evidence.
+    seafood_text = re.sub(
+        r"\b(?:pond|aquarium|fish tank|lago|aquario)\b[^.!?\n]{0,80}\b(?:fish|peixes?)\b",
+        " ", lookup_text,
+    )
+    seafood = bool(_RESTAURANT_SEAFOOD_EVIDENCE_RE.search(seafood_text))
     low_price = bool(_RESTAURANT_LOW_PRICE_EVIDENCE_RE.search(evidence_text))
     mid_price = bool(_RESTAURANT_MID_PRICE_EVIDENCE_RE.search(evidence_text))
     high_price = bool(_RESTAURANT_HIGH_PRICE_EVIDENCE_RE.search(evidence_text))
@@ -4064,6 +4321,9 @@ def _build_restaurant_preference_note(query: Optional[str], language: str = "en"
             "vegetarian": "opção vegetariana",
             "asian": "cozinha asiática",
             "no_seafood": "sem marisco/peixe",
+            "seafood": "marisco/peixe",
+            "view": "vista para o rio ou mar",
+            "terrace": "esplanada",
         }
         requested = ", ".join(labels[key] for key in preference_flags)
         return (
@@ -4078,6 +4338,9 @@ def _build_restaurant_preference_note(query: Optional[str], language: str = "en"
         "vegetarian": "vegetarian option",
         "asian": "Asian cuisine",
         "no_seafood": "no seafood/fish",
+        "seafood": "seafood/fish",
+        "view": "river or sea view",
+        "terrace": "terrace",
     }
     requested = ", ".join(labels[key] for key in preference_flags)
     return (
@@ -5023,7 +5286,9 @@ def _infer_place_query_intent(query: Optional[str], category: Optional[str]) -> 
         ],
     ):
         return "traditional_food"
-    if _text_contains_fuzzy_term(query, ["restaurant", "restaurante", "food", "dinner", "lunch", "brunch", "gastronomy"]):
+    if normalized_category == "restaurants" or _text_contains_fuzzy_term(
+        query, ["restaurant", "restaurante", "food", "seafood", "marisco", "marisqueira", "dinner", "lunch", "brunch", "gastronomy"],
+    ):
         return "food"
     if _text_contains_fuzzy_term(query, ["hotel", "stay", "accommodation", "guest house"]):
         return "accommodation"
@@ -5099,16 +5364,36 @@ def _infer_specific_place_fallback_category(query: Optional[str], category: Opti
 
 def _infer_event_date_filter_from_query(query: Optional[str]) -> Optional[str]:
     """Infers lightweight date filters directly from common PT/EN event phrasing."""
-    normalized_query = _normalize_lookup_text(query)
+    normalized_query = _normalize_lookup_text(without_estate_names(query))
     if not normalized_query:
         return None
+
+    # A correction starts by declaring the relevant day, before mentioning
+    # the dates that were incorrectly returned in the preceding answer.
+    correction = re.match(r'^(?:hoje|hj|today)\s+(?:e|is)\s+(?:dia\s+)?(\d{1,2})\b', normalized_query)
+    if correction:
+        declared_date = _EVENT_NAMED_DATE_PATTERN.match(normalized_query, correction.start(1))
+        if declared_date:
+            parsed_date = _parse_explicit_event_date(declared_date.group(0))
+            return parsed_date.strftime('%Y-%m-%d') if parsed_date else declared_date.group(0)
+        try:
+            return lisbon_now().replace(day=int(correction.group(1))).strftime('%Y-%m-%d')
+        except ValueError:
+            return correction.group(0)
+    numeric_date = re.search(r'\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})\b', query or '')
+    named_date = _EVENT_NAMED_DATE_PATTERN.search(query or '')
+    explicit_dates = [match for match in (numeric_date, named_date) if match]
+    if explicit_dates:
+        first_date = min(explicit_dates, key=lambda match: match.start()).group(0)
+        parsed_date = _parse_explicit_event_date(first_date)
+        return parsed_date.strftime('%Y-%m-%d') if parsed_date else first_date
 
     mappings = [
         (["this weekend", "este fim de semana", "fim de semana", "weekend"], "this weekend"),
         (["next week", "proxima semana", "próxima semana"], "next week"),
         (["this week", "esta semana"], "this week"),
         (["tomorrow", "amanha", "amanhã"], "tomorrow"),
-        (["today", "hoje"], "today"),
+        (["today", "hoje", "hj"], "today"),
         (["monday", "segunda feira", "segunda"], "monday"),
         (["tuesday", "terca feira", "terca"], "tuesday"),
         (["wednesday", "quarta feira", "quarta"], "wednesday"),
@@ -5123,7 +5408,7 @@ def _infer_event_date_filter_from_query(query: Optional[str]) -> Optional[str]:
     ]
 
     for terms, inferred_filter in mappings:
-        if any(term in normalized_query for term in terms):
+        if any(re.search(rf'\b{re.escape(term)}\b', normalized_query) for term in terms):
             return inferred_filter
     return None
 
@@ -5292,6 +5577,9 @@ def _fallback_search(query: str, category: str, data: List[Dict], max_results: i
             item.get('title', ''),
             item.get('url', ''),
             item.get('location', ''),
+            item.get('address', ''),
+            item.get('short_description', ''),
+            item.get('full_description', ''),
         ])
         if not _matches_place_location_hints(location_hint_text, location_hints):
             continue
@@ -5339,6 +5627,8 @@ def search_cultural_events(
     offset: int = 0,
     specific_lookup: bool = False,
     language: Optional[str] = None,
+    single_day_only: bool = False,
+    excluded_event_urls: Optional[List[str]] = None,
 ) -> str:
     """
     Search for cultural events in Lisbon with DATE FILTERING.
@@ -5365,6 +5655,11 @@ def search_cultural_events(
             Default: 'upcoming' (next 30 days).
         max_results (int): Maximum number of results to return (default: 10).
         offset (int): Number of matching results to skip before returning the next batch.
+        specific_lookup (bool): Match a named event by title.
+        single_day_only (bool): Require a complete one-day programme, excluding
+            recurring events and programmes spanning several dates.
+        excluded_event_urls (list[str], optional): Already shown VisitLisboa
+            event URLs to exclude before pagination and the result limit.
 
     Returns:
         str: Formatted list of matching events with dates and links.
@@ -5402,9 +5697,7 @@ def search_cultural_events(
         )
         if category_filter_query:
             specific_lookup_phrase = None
-        if specific_lookup and query and not specific_lookup_phrase and (category or date_filter or excluded_category_keys):
-            specific_lookup = False
-        elif specific_lookup and query and not specific_lookup_phrase:
+        if specific_lookup and query and not specific_lookup_phrase:
             specific_lookup_phrase = _normalize_lookup_text(query)
         effective_query = specific_lookup_phrase or query
         free_filter_requested = _query_requests_free_events(effective_query or query)
@@ -5431,6 +5724,12 @@ def search_cultural_events(
             date_filter = _infer_event_date_filter_from_query(query) or 'upcoming'
 
         start_date, end_date = parse_date_range(date_filter) if date_filter else (None, None)
+        if date_filter and not start_date and not end_date:
+            return (
+                "Não consegui interpretar a data pedida. Indica uma data no formato dia/mês/ano."
+                if render_language == 'pt'
+                else "I could not interpret the requested date. Give a date in day/month/year format."
+            )
 
         # Logging
         date_connector = "a" if render_language == "pt" else "to"
@@ -5446,19 +5745,40 @@ def search_cultural_events(
 
         # ALWAYS load JSON for date filtering (vector store doesn't filter by date)
         all_events_data = _load_events_json()
-        events_data = list(all_events_data)
+        excluded_urls = {
+            str(url).split('?', 1)[0].split('#', 1)[0].rstrip('/') for url in excluded_event_urls or []
+        }
+        events_data = [
+            dict(event) for event in all_events_data
+            if str(event.get('url') or '').split('?', 1)[0].split('#', 1)[0].rstrip('/') not in excluded_urls
+        ]
 
-        if not events_data:
+        if not all_events_data:
             return "❌ Events data not available."
 
-        undated_candidates = [event for event in all_events_data if not get_event_dates(event)]
+        undated_candidates = [event for event in events_data if not get_event_dates(event)]
 
         # Step 1: Filter by date FIRST (most important)
         if start_date or end_date:
             events_data = filter_events_by_date(events_data, start_date, end_date)
             logger.info(f"After date filter: {len(events_data)} events")
+        if single_day_only:
+            events_data = [event for event in events_data if _event_is_single_day(event)]
+            undated_candidates = []
 
         if not events_data:
+            if excluded_urls:
+                return (
+                    '❌ Não encontrei mais eventos confirmados para os mesmos filtros.'
+                    if render_language == 'pt'
+                    else '❌ No more confirmed events were found for the same filters.'
+                )
+            if single_day_only:
+                return (
+                    '❌ Não encontrei eventos confirmados cuja programação dure apenas um dia no período pedido.'
+                    if render_language == 'pt'
+                    else '❌ No events with a confirmed one-day programme were found in the requested period.'
+                )
             # No events in date range
             today = lisbon_now()
             if render_language == "pt":
@@ -5689,6 +6009,9 @@ def search_cultural_events(
             event['_duration_days'] = get_event_duration_days(event)
             event['_query_match_score'] = query_scores.get(id(event), 0.0)
             event['_geography_score'] = 1 if _event_within_requested_geography(event, query) else 0
+            event['_on_reference_day'] = bool(start_date and _event_overlaps_date_window(
+                event, start_date, start_date + timedelta(days=1),
+            ))
 
         if specific_lookup_phrase:
             exact_matches = [event for event in events_data if id(event) in strong_specific_event_ids]
@@ -5706,6 +6029,7 @@ def search_cultural_events(
             events_data.sort(
                 key=lambda e: (
                     e.get('_geography_score', 0),
+                    e.get('_on_reference_day', False),
                     e.get('_query_match_score', 0.0),
                     e.get('_relevance_score', 0.0),
                 ),
@@ -5719,7 +6043,7 @@ def search_cultural_events(
             )
         else:
             events_data.sort(
-                key=lambda e: (e.get('_geography_score', 0), e.get('_relevance_score', 0)),
+                key=lambda e: (e.get('_geography_score', 0), e.get('_on_reference_day', False), e.get('_relevance_score', 0)),
                 reverse=True,
             )
             logger.info(
@@ -5823,8 +6147,8 @@ def search_cultural_events(
                 start_date=start_date,
                 end_date=end_date,
             )
-            duration = event.get('_duration_days', get_event_duration_days(event))
-            duration_label = _format_event_duration_label(duration, language=render_language)
+            duration = event['_duration_days']
+            duration_label = _format_event_duration_label(duration, language=render_language, event=event)
             description_summary = _localize_visitlisboa_description(
                 _summarize_event_description(event.get('short_description') or event.get('full_description')),
                 language=render_language,
@@ -6213,6 +6537,8 @@ def search_places_attractions(  # pyright: ignore[reportGeneralTypeIssues]
                         metadata.get('title', ''),
                         metadata.get('url', ''),
                         raw_location,
+                        (full_place_data or {}).get('short_description', ''),
+                        (full_place_data or {}).get('full_description', ''),
                     ])
                     service_anchor_text = _join_user_facing_parts([
                         metadata.get('title', ''),
@@ -6401,6 +6727,7 @@ def search_places_attractions(  # pyright: ignore[reportGeneralTypeIssues]
         )
         if should_use_json_fallback and (
             len(visitlisboa_results) < requested_window
+            or specific_lookup_query
             or tickets_requested
             or schedule_requested
             or restaurant_preference_flags_for_search
@@ -6409,7 +6736,7 @@ def search_places_attractions(  # pyright: ignore[reportGeneralTypeIssues]
                 query=effective_query or query,
                 category=category,
                 data=_load_places_json(),
-                max_results=5000 if (tickets_requested or schedule_requested or restaurant_preference_flags_for_search) else requested_window * 2,
+                max_results=5000 if (specific_lookup_query or tickets_requested or schedule_requested or restaurant_preference_flags_for_search) else requested_window * 2,
             )
             fallback_results = [_convert_raw_place_to_result(item) for item in fallback_items]
             if tickets_requested or schedule_requested:
@@ -6423,7 +6750,9 @@ def search_places_attractions(  # pyright: ignore[reportGeneralTypeIssues]
             combined_visitlisboa: List[Dict[str, Any]] = []
             seen_visitlisboa_keys: set[str] = set()
             _append_unique_place_results(combined_visitlisboa, visitlisboa_results, seen_visitlisboa_keys)
-            fallback_limit = None if (tickets_requested or schedule_requested or restaurant_preference_flags_for_search) else requested_window
+            # Named lookup must inspect all matching catalogue candidates before
+            # its exact-name filter and the final display window are applied.
+            fallback_limit = None if (specific_lookup_query or tickets_requested or schedule_requested or restaurant_preference_flags_for_search) else requested_window
             _append_unique_place_results(combined_visitlisboa, fallback_results, seen_visitlisboa_keys, limit=fallback_limit)
             visitlisboa_results = combined_visitlisboa
 
@@ -6466,7 +6795,12 @@ def search_places_attractions(  # pyright: ignore[reportGeneralTypeIssues]
                     nearby_results.append(result)
                 if query_intent == "top_attractions":
                     nearby_results = _rank_top_attractions_near_reference(nearby_results)
-                visitlisboa_results = nearby_results[: max(requested_window, max_results)]
+                # Cuisine and dietary constraints are checked below. A nearer
+                # generic restaurant must not fill the page before that check.
+                visitlisboa_results = (
+                    nearby_results if restaurant_preference_flags_for_search
+                    else nearby_results[: max(requested_window, max_results)]
+                )
 
         if query_intent == "top_attractions" and not (proximity_reference and not specific_lookup):
             supplemental_items = _fallback_search(

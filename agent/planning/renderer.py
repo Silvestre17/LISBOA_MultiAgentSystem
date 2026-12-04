@@ -9,7 +9,7 @@
 # ==========================================================================
 
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Dict, Iterable, List
 
 from agent.planning.models import PlanDraft, SourceRef
@@ -21,6 +21,7 @@ def render_plan_markdown(
     language: str = "en",
     *,
     infer_missing_walks: bool = True,
+    start_date: date | None = None,
 ) -> str:
     """Render a plan draft using the LISBOA visual response contract.
 
@@ -31,6 +32,8 @@ def render_plan_markdown(
         infer_missing_walks: Whether to add generic walking lines between
             adjacent stops in the same zone. Plans whose legs were resolved
             by the Transport worker pass ``False``.
+
+        start_date: Confirmed first calendar date for numbered plan days.
 
     Returns:
         Markdown answer ready for Streamlit rendering.
@@ -59,7 +62,11 @@ def render_plan_markdown(
         for index, block in enumerate(draft.blocks, start=1):
             if multi_day and getattr(block, "day", 0) and block.day != current_day:
                 current_day = block.day
-                lines.extend(["", f"#### 🗓️ **{'Dia' if is_pt else 'Day'} {current_day}**"])
+                calendar_label = ""
+                if start_date is not None:
+                    calendar_day = start_date + timedelta(days=current_day - 1)
+                    calendar_label = f" ({calendar_day.strftime('%d/%m/%Y')})"
+                lines.extend(["", f"#### 🗓️ **{'Dia' if is_pt else 'Day'} {current_day}{calendar_label}**"])
             block_title = _clean_inline(block.title) or (f"Bloco {index}" if is_pt else f"Block {index}")
             block_title = re.sub(r"^(?:Block|Bloco)\s*\d+\s*[·:-]\s*", "", block_title, flags=re.IGNORECASE).strip()
             lines.extend(["", f"- **🏷️ {block_title}**"])

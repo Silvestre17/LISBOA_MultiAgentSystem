@@ -14,6 +14,7 @@ import uuid
 from copy import deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from tools.utils import without_weekday_feira
 from tools.visitlisboa_api import (
@@ -21,11 +22,13 @@ from tools.visitlisboa_api import (
     _extract_requested_schedule_days,
     _extract_specific_event_lookup_phrase,
     _extract_specific_place_lookup_phrase,
+    _infer_event_date_filter_from_query,
     _load_places_json,
     _localize_event_category,
     _localize_event_date_filter,
     _score_specific_place_lookup_match,
     first_request_clause,
+    parse_date_range,
     search_guide_passages,
 )
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -637,6 +640,12 @@ class ResearcherAgent(BaseAgent):
     def reset_conversation_context(self) -> None:
         """Clears cached result-window context for this session."""
         self._last_search_context = None
+        self._pending_deterministic_replay = None
+        self._pending_pagination_replay = None
+
+    def reset_llm_usage_tracking(self) -> None:
+        """Start a chat turn without replaying the previous answer as a retry."""
+        super().reset_llm_usage_tracking()
         self._pending_deterministic_replay = None
         self._pending_pagination_replay = None
 
@@ -1951,7 +1960,7 @@ class ResearcherAgent(BaseAgent):
                 "veganos",
                 "veganas",
             ]
-        ):
+        ) or re.search(r"\b(?:where\s+can\s+i|onde\s+posso)\s+(?:eat|comer|dine)\b", query):
             signals.append("Restaurants")
         if any(
             term in query
@@ -2278,26 +2287,14 @@ class ResearcherAgent(BaseAgent):
             r"\bmore\s+(?:\d{1,2}\s+)?(?:results?|places?|events?|options?)\b",
             r"\b(?:mais|proxim[oa]s?|seguintes?)\s+(?:(?:\d{1,2}|um|uma|dois|duas|tr[eê]s|tres|quatro|cinco|seis|sete|oito|nove|dez)\s+)?"
             r"(?:resultados?|locais?|eventos?|op[cç][oõ]es|opcoes|atracoes|restaurantes?|museus?|miradouros?|jardins?|monumentos?|bares?)\b",
-            # "Mostra-me mais", "dá-me mais", "show me more".
-            r"\b(?:mostra|mostre|da|quero)(?:-me)?\s+mais\b(?!\s+(?:informac|detalhe|sobre))",
-            r"\b(?:show|give)\s+(?:me\s+)?more\b",
+            r"\b(?:mostra|mostre|da|diz|quero)(?:[- ]me)?\s+mais\b"
+            r"(?!\s+(?:informa\w*|detalhes?|sobre|acerca))",
+            r"\b(?:show|give|tell)\s+(?:me\s+)?more\b(?!\s+(?:about|details?|information))",
+            r"^\s*(?:e\s+|and\s+)?(?:mais|more)\s*[?!.]*\s*$",
             r"\b(?:outro|outra|outros|outras)\s+(?:(?:\d{1,2}|um|uma|dois|duas|tr[eê]s|tres|quatro|cinco|seis|sete|oito|nove|dez)\s+)?(?:resultados?|locais?|eventos?|op[cç][oõ]es|opcoes|atra[cç][oõ]es|atracoes|restaurantes?|museus?)\b",
             r"^\s*(?:outro|outra|outros|outras|mais\s+um|mais\s+uma|another|one\s+more)\s*$",
         ]
         if not any(re.search(pattern, normalized_query) for pattern in explicit_pagination_patterns):
-            return None
-
-        explicit_window_hint = True
-        generic_more_hint = any(token in normalized_query for token in ["more", "mais"])
-        result_nouns = [
-            "result", "results", "event", "events", "evento", "eventos",
-            "place", "places", "local", "locais", "attraction", "attractions",
-            "atração", "atrações", "atracao", "atracoes",
-            "option", "options", "opção", "opções", "opcao", "opcoes",
-            "museum", "museums", "museu", "museus", "hospital", "hospitals",
-            "restaurant", "restaurants", "restaurante", "restaurantes",
-        ]
-        if not explicit_window_hint and not (generic_more_hint and any(noun in normalized_query for noun in result_nouns)):
             return None
 
         word_to_number = {
@@ -2327,14 +2324,16 @@ class ResearcherAgent(BaseAgent):
         }
 
         explicit_count: Optional[int] = None
-        number_match = re.search(r"\b(\d{1,2})\b", query)
-        if number_match:
-            explicit_count = max(1, int(number_match.group(1)))
-        else:
-            for word, value in word_to_number.items():
-                if re.search(rf"\b{re.escape(word)}\b", query):
-                    explicit_count = value
-                    break
+        count_match = re.search(
+            rf"\b(?:mais|more|outr[oa]s?|another|next|following)\s+"
+            rf"(\d{{1,2}}|{'|'.join(word_to_number)})\b",
+            normalized_query,
+        )
+        if count_match:
+            count_text = count_match.group(1)
+            explicit_count = max(1, int(count_text)) if count_text.isdigit() else word_to_number[count_text]
+        elif normalized_query.strip(" ?!.") in {"outro", "outra", "another", "one more"}:
+            explicit_count = 1
 
         return {"count": explicit_count}
 
@@ -2478,6 +2477,8 @@ class ResearcherAgent(BaseAgent):
         language: str,
         source_query: str,
         offset: int = 0,
+        shown_event_urls: Optional[list[str]] = None,
+        event_location: Optional[str] = None,
     ) -> None:
         """Stores enough context to continue a prior event/place result batch."""
         safe_page_size = max(1, int(page_size or 5))
@@ -2493,6 +2494,11 @@ class ResearcherAgent(BaseAgent):
             "language": language,
             "source_query": source_query,
         }
+        if domain == "events":
+            self._last_search_context.update(
+                shown_event_urls=shown_event_urls or [],
+                event_location=event_location,
+            )
 
     @staticmethod
     def _localize_continued_search_filter_token(value: str, language: str) -> str:
@@ -2652,15 +2658,9 @@ class ResearcherAgent(BaseAgent):
         offset = max(0, int(self._last_search_context.get("next_offset") or 0))
         base_args = deepcopy(self._last_search_context.get("base_args") or {})
         if cached_domain == "events":
-            additional_exclusions = self._extract_excluded_event_categories(user_message)
-            if additional_exclusions:
-                existing_exclusions = [
-                    value.strip()
-                    for value in re.split(r"[,;/|]+", str(base_args.get("exclude_categories") or ""))
-                    if value.strip()
-                ]
-                merged_exclusions = list(dict.fromkeys([*existing_exclusions, *additional_exclusions]))
-                base_args["exclude_categories"] = ", ".join(merged_exclusions)
+            if self._event_follow_up_kind(user_message) != "more":
+                return None
+            return self._run_direct_event_lookup(user_message, language, follow_up="more", count=count)
         args = {**base_args, "max_results": count, "offset": offset}
 
         result = str(self._invoke_tool(tool, args, tool_name=tool_name)).strip()
@@ -2676,10 +2676,7 @@ class ResearcherAgent(BaseAgent):
             offset=offset,
         )
 
-        if cached_domain == "events":
-            source_line = self._build_events_source_line(language)
-        else:
-            source_line = self._build_places_source_line(result, language)
+        source_line = self._build_places_source_line(result, language)
         if shown_count == 0:
             response = self._build_no_more_pagination_response(
                 domain=cached_domain,
@@ -3026,37 +3023,67 @@ class ResearcherAgent(BaseAgent):
 
     @staticmethod
     def _extract_event_date_filter(user_message: str) -> Optional[str]:
-        """Extracts a lightweight date filter for direct event tool lookups."""
+        """Use the same date interpretation as the event catalogue."""
         from tools.utils import without_estate_names
 
-        query = without_estate_names(user_message).lower()
-        query_key = unicodedata.normalize("NFKD", query)
-        query_key = query_key.encode("ascii", "ignore").decode("ascii")
-        mappings = [
-            (["this weekend", "este fim de semana", "fim de semana"], "this weekend"),
-            (["next week", "próxima semana", "proxima semana"], "next week"),
-            (["this week", "esta semana"], "this week"),
-            (["tomorrow", "amanhã", "amanha"], "tomorrow"),
-            (["today", "hoje"], "today"),
-            (["next month", "próximo mês", "proximo mes"], "next month"),
-            (["this month", "este mês", "este mes"], "this month"),
-        ]
-        for terms, date_filter in mappings:
-            if any(term in query for term in terms):
-                return date_filter
-        weekday_mappings = [
-            (["monday", "segunda feira", "segunda"], "monday"),
-            (["tuesday", "terca feira", "terca"], "tuesday"),
-            (["wednesday", "quarta feira", "quarta"], "wednesday"),
-            (["thursday", "quinta feira", "quinta"], "thursday"),
-            (["friday", "sexta feira", "sexta"], "friday"),
-            (["saturday", "sabado"], "saturday"),
-            (["sunday", "domingo"], "sunday"),
-        ]
-        for terms, date_filter in weekday_mappings:
-            if any(re.search(rf"\b{re.escape(term)}\b", query_key) for term in terms):
-                return date_filter
-        return None
+        return _infer_event_date_filter_from_query(without_estate_names(user_message))
+
+    @classmethod
+    def _requests_single_day_events(cls, message: str) -> bool:
+        """Distinguish a restriction on event duration from a calendar date."""
+        text = cls._normalize_event_preference_text(message)
+        return bool(re.search(
+            r"\b(?:so\s+mesmo\s+(?:hj|hoje|amanha)|(?:um\s+(?:so|unico)|so\s+um)\s+dia|"
+            r"(?:sem|exclui)\s+(?:eventos\s+)?recorrentes|"
+            r"one\s+day\s+(?:events?|only)|single\s+day|one\s+off|non\s+recurring|"
+            r"(?:sejam|durem|acontecam|duracao)\s+(?:so|apenas)\s+(?:hj|hoje|amanha)|"
+            r"(?:take\s+place|happen|run)\s+(?:only|just)\s+(?:today|tomorrow))\b",
+            text,
+        ))
+
+    @classmethod
+    def _event_follow_up_kind(cls, message: str) -> str:
+        """Recognize continuations that can use the saved event search directly."""
+        text = cls._normalize_event_preference_text(message)
+        if cls._is_mixed_event_place_query(message) or cls._infer_search_domain_from_query(message) == "places":
+            return ""
+        if re.search(r"\b(?:destes|destas|desses|dessas|of these|of those)\b", text):
+            return ""  # A comparison of displayed results is a different operation.
+        if re.match(r"^(?:hj|hoje|today)\s+(?:e|is)\s+(?:dia\s+)?\d", text):
+            return "correction"
+        if cls._extract_pagination_request(message):
+            return "more"
+        named = _extract_specific_event_lookup_phrase(message)
+        if (
+            named
+            and not cls._specific_event_lookup_is_category_noise(named)
+            and cls._is_named_lookup_followup(message)
+        ):
+            return "named"
+        compact_date = re.match(
+            r"^(?:e\s+|and\s+)?(?:hj|hoje|amanha|today|tomorrow|sabado|domingo|saturday|sunday|"
+            r"(?:este\s+)?fim\s+de\s+semana|this\s+weekend)$", text,
+        )
+        if compact_date:
+            return "refine"
+        modifier = re.match(
+            r"^(?:(?:ah\s+)?ok\s+)?(?:e|and|mas|but|so|apenas|only|sem|without|"
+            r"gratuit[oa]s?|gratis|free)\b", text,
+        )
+        if modifier and (
+            cls._requests_single_day_events(message)
+            or cls._extract_excluded_event_categories(message)
+            or cls._infer_event_category_hint(message)
+            or cls._extract_event_date_filter(message)
+            or cls._is_outdoor_event_query(message)
+            or re.search(r"\b(?:gratuit[oa]s?|gratis|free)\b", text)
+            or (
+                re.match(r"^(?:e |and )?(?:so |only |apenas )?(?:em|no|na|in|near|perto de)\s+", text)
+                and cls._extract_event_location_constraint(message)
+            )
+        ):
+            return "refine"
+        return ""
 
     @staticmethod
     def _is_category_date_event_discovery(user_message: str) -> bool:
@@ -3274,6 +3301,8 @@ class ResearcherAgent(BaseAgent):
             "este", "esta", "fim", "weekend", "mes", "month", "semana", "week", "hoje",
             "today", "amanha", "tomorrow", "junho", "june", "maio", "may",
             "para", "com", "perto", "near", "fado", "jazz", "rock", "pop",
+            "hj", "so", "mesmo", "apenas", "sejam", "durem", "acontecam",
+            "duracao", "pois", "um", "dia", "only", "just", "one", "day",
         }
         return all(token in category_noise for token in tokens)
 
@@ -3761,7 +3790,7 @@ class ResearcherAgent(BaseAgent):
                 r"cruises?|cruzeiros?|beaches|praias?|golfe?|golf|fado|nightlife|bars?)\b",
                 query,
             )
-        )
+        ) or bool(re.search(r"\b(?:where\s+can\s+i|onde\s+posso)\s+(?:eat|comer|dine)\b", query))
         if has_place_like_query:
             event_keywords = [keyword for keyword in event_keywords if keyword != "show"]
         if ResearcherAgent._query_excludes_museum_venues(user_message) and re.search(
@@ -3927,6 +3956,14 @@ class ResearcherAgent(BaseAgent):
         ):
             return False
         if re.search(r"\b(history|historical|historia|culture|cultura)\b", normalized):
+            return True
+        if re.search(
+            r"\b(?:quem|quando|who|when)\b.{0,100}\b(?:constru\w*|fundad\w*|"
+            r"inaugur\w*|concluid\w*|terminad\w*|built|build|commission\w*|"
+            r"founded|completed|finished|inaugurated|opened|entrou\s+em\s+funcionamento|"
+            r"comecou\s+a\s+funcionar|started\s+operating|began\s+operating)\b",
+            normalized,
+        ):
             return True
         return bool(
             re.search(r"\b(?:explica|explicar|explain|resumo|resume|summari[sz]e|o que era|what was)\b", normalized)
@@ -4252,6 +4289,8 @@ class ResearcherAgent(BaseAgent):
             return True
         if normalized in {"lisboa", "lisbon"}:
             return True
+        if re.fullmatch(r"(?:dia )?\d{1,4}(?:\s+(?:de|\d{1,4}))*", normalized):
+            return True
 
         tokens = re.findall(r"[a-z0-9]+", normalized)
         month_tokens = {
@@ -4371,7 +4410,10 @@ class ResearcherAgent(BaseAgent):
             f"{self._build_events_source_line(language)}"
         ).strip()
 
-    def _no_event_answer(self, result: str, args: Dict[str, Any], location: str, language: str, events_tool: Any) -> str:
+    def _no_event_answer(
+        self, result: str, args: Dict[str, Any], location: str, language: str, events_tool: Any,
+        *, allow_alternatives: bool = True,
+    ) -> str:
         """Return a no-result event answer that names the request and offers same-date alternatives.
 
         "Jazz tomorrow in Alverca" with no match says exactly that, then lists
@@ -4385,6 +4427,7 @@ class ResearcherAgent(BaseAgent):
             location: Place the user named, if any.
             language: Output language.
             events_tool: The ``search_cultural_events`` tool.
+            allow_alternatives: Whether the search may offer results outside the requested theme.
 
         Returns:
             Markdown answer without the source footer.
@@ -4420,15 +4463,23 @@ class ResearcherAgent(BaseAgent):
                 f"VisitLisboa has no confirmed events{' for ' + what if what else ''}{' ' + when if when else ''}"
                 f"{' in ' + location if location else ''}."
             )
+        if args.get("single_day_only"):
+            sentence = (
+                f"Não encontrei eventos de um só dia{' ' + when if when else ''}"
+                f"{' na zona de ' + location if location else ''} que cumpram os filtros pedidos."
+                if is_pt else
+                f"I found no confirmed single-day events{' ' + when if when else ''}"
+                f"{' in ' + location if location else ''} matching your filters."
+            )
         base = {"max_results": 3, "language": language, "offset": 0}
         if date_filter:
             base["date_filter"] = date_filter
         if args.get("exclude_categories"):
             base["exclude_categories"] = args["exclude_categories"]
         candidates = []
-        if category and (theme or location):
+        if allow_alternatives and category and (theme or location):
             candidates.append({**base, "category": category})
-        if category or theme or location:
+        if allow_alternatives and (category or theme or location):
             candidates.append(dict(base))
         # Alternatives are compact lines, not event cards: the final event
         # formatting rebuilds every card as a requested result.
@@ -4577,6 +4628,9 @@ class ResearcherAgent(BaseAgent):
         user_message: str,
         language: str,
         structured_plan: Optional[Dict[str, Any]] = None,
+        *,
+        follow_up: str = "",
+        count: Optional[int] = None,
     ) -> str:
         """Runs a deterministic VisitLisboa event lookup with explicit date parsing."""
         events_tool = self._get_tool_by_name("search_cultural_events")
@@ -4587,37 +4641,38 @@ class ResearcherAgent(BaseAgent):
                 else "I couldn't access the event search tool right now."
             )
 
-        requested_count = 10 if re.search(
+        context = getattr(self, "_last_search_context", None) or {}
+        previous_args = context.get("base_args", {}) if follow_up else {}
+        if follow_up == "named":
+            # A specific event is its own lookup; only dates in this turn
+            # constrain it, rather than the previous discovery list.
+            previous_args = {}
+        previous_location = context.get("event_location") if follow_up else None
+        seen_urls = context.get("shown_event_urls", []) if follow_up else []
+        previous_urls = seen_urls if follow_up == "more" else []
+        user_message = re.sub(r"\bhj\b", "hoje", user_message, flags=re.IGNORECASE)
+        if follow_up == "correction":
+            # Dates in the complaint refer to the old results, not the new search.
+            user_message = re.split(r"\.{2,}|…|\b(?:pq|porque|why)\b", user_message, maxsplit=1, flags=re.IGNORECASE)[0]
+
+        requested_count = count or (10 if re.search(
             r"\b(?:todos?|todas?|all|everything|tudo|lista(?:r)?|list)\b",
             self._normalize_event_preference_text(user_message),
             flags=re.IGNORECASE,
-        ) else 5
+        ) else 5)
         args = {"max_results": requested_count, "language": language, "offset": 0}
         date_filters = [] if structured_plan else self._extract_event_date_filters(user_message)
         inherited_date_filter: Optional[str] = None
-        if not structured_plan and not date_filters:
-            last_search_context = getattr(self, "_last_search_context", None)
-            last_base_args = (
-                last_search_context.get("base_args", {})
-                if isinstance(last_search_context, dict)
-                and last_search_context.get("domain") == "events"
-                and isinstance(last_search_context.get("base_args"), dict)
-                else {}
-            )
-            if (
-                last_base_args.get("date_filter")
-                and (
-                    self._infer_event_category_hint(user_message)
-                    or self._extract_excluded_event_categories(user_message)
-                    or self._is_named_lookup_followup(user_message)
-                )
-            ):
-                inherited_date_filter = str(last_base_args["date_filter"]).strip() or None
+        if not date_filters:
+            inherited_date_filter = previous_args.get("date_filter")
         date_filter = self._normalize_structured_date_filter(
             structured_plan.get("date_filter"),
             user_message,
         ) if structured_plan else (date_filters[0] if len(date_filters) == 1 else inherited_date_filter)
-        excluded_categories = self._extract_excluded_event_categories(user_message)
+        excluded_categories = list(dict.fromkeys([
+            *filter(None, re.split(r"\s*[,;/|]+\s*", str(previous_args.get("exclude_categories") or ""))),
+            *self._extract_excluded_event_categories(user_message),
+        ]))
         category_hint = self._infer_event_category_hint(user_message)
         if category_hint:
             requested_category_keys = {
@@ -4689,9 +4744,10 @@ class ResearcherAgent(BaseAgent):
             extracted_focus_query = None
         else:
             extracted_focus_query = cleaned_raw_focus_query
-        if broad_date_discovery or category_date_discovery or category_discovery:
+        # A current-turn date can narrow a named event while preserving its name.
+        if follow_up != "named" and (broad_date_discovery or category_date_discovery or category_discovery):
             specific_lookup = None
-        elif not structured_plan and date_filter and not extracted_focus_query:
+        elif follow_up != "named" and not structured_plan and date_filter and not extracted_focus_query:
             specific_lookup = None
         focus_query = focus_query or specific_lookup or extracted_focus_query
         if outdoor_event_query:
@@ -4741,7 +4797,38 @@ class ResearcherAgent(BaseAgent):
             else:
                 focus_query = f"{location_constraint} eventos" if language == "pt" else f"{location_constraint} events"
 
+        if follow_up and follow_up != "named":
+            old_query = str(previous_args.get("query") or "")
+            new_location = location_constraint
+            location_constraint = location_constraint or previous_location
+            if new_location and previous_location and new_location != previous_location:
+                old_query = re.sub(rf"^{re.escape(previous_location)}\b\s*", "", old_query, flags=re.IGNORECASE)
+            if (
+                category_hint and category_hint != previous_args.get("category")
+                or precise_theme_focus
+                or strict_theme_focus
+            ):
+                old_query = "free" if re.search(r"\b(?:free|gratuit\w*|gr[aá]tis)\b", old_query) else ""
+            elif new_location and not focus_query:
+                focus_query = f"{new_location} eventos" if language == "pt" else f"{new_location} events"
+            if location_constraint and not new_location and (focus_query or not old_query):
+                focus_query = f"{location_constraint} {focus_query or ('eventos' if language == 'pt' else 'events')}"
+            # Search modifiers can narrow the saved theme, while a new named
+            # event is handled as its own lookup.
+            focus_query = " ".join(dict.fromkeys(part for part in (focus_query, old_query) if part)) or None
+            category_hint = category_hint or previous_args.get("category")
+            specific_lookup = None
+        elif follow_up == "named":
+            focus_query = specific_lookup or focus_query
+            category_hint = None
+            excluded_categories = []
+
+        invalid_date = False
         if date_filter:
+            start, end = parse_date_range(date_filter)
+            invalid_date = not (start or end)
+            if start and end and (end - start).days == 1:
+                date_filter = start.date().isoformat()
             args["date_filter"] = date_filter
         if category_hint:
             args["category"] = category_hint
@@ -4751,6 +4838,15 @@ class ResearcherAgent(BaseAgent):
             args["query"] = focus_query
         if specific_lookup:
             args["specific_lookup"] = True
+        if self._requests_single_day_events(user_message) or previous_args.get("single_day_only"):
+            args["single_day_only"] = True
+        if previous_urls:
+            args["excluded_event_urls"] = previous_urls
+        elif follow_up == "more" and previous_args == {
+            key: value for key, value in args.items() if key not in {"max_results", "offset"}
+        }:
+            # Fall back to the old offset only for context saved without URLs.
+            args["offset"] = int(context.get("next_offset") or 0)
 
         if len(date_filters) > 1:
             dated_result_blocks: list[tuple[str, str]] = []
@@ -4765,14 +4861,29 @@ class ResearcherAgent(BaseAgent):
             result = self._format_multi_date_event_results(dated_result_blocks, language)
         else:
             result = str(self._invoke_tool(events_tool, args, tool_name="search_cultural_events")).strip()
+        if invalid_date:
+            return result
+        if re.search(r"(?m)^❌ (?:Events data not available|Error searching events)\b", result):
+            return (
+                "De momento, não consegui consultar o catálogo de eventos da VisitLisboa."
+                if language == "pt" else
+                "I could not access the VisitLisboa events listing right now."
+            )
         if language == "pt":
             result = result.replace("Family & Kids", "Família e Crianças")
         result = self._filter_event_result_for_excluded_museum_venues(result, user_message, language)
         no_result = len(date_filters) <= 1 and (
             result.lstrip().startswith("❌") or self._event_result_no_confirmed_events(result.split("\n\n", 1)[0])
         )
-        if no_result:
-            result = self._no_event_answer(result, args, location_constraint or "", language, events_tool)
+        if no_result and follow_up == "more":
+            result = self._build_no_more_pagination_response(
+                domain="events", base_args=args, language=language, source_line="",
+            )
+        elif no_result:
+            result = self._no_event_answer(
+                result, args, location_constraint or "", language, events_tool,
+                allow_alternatives=not (follow_up or requests_free_event or args.get("single_day_only")),
+            )
         elif re.search(r"\b(?:m[uú]sica\s+ao\s+vivo|musica\s+ao\s+vivo|live\s+music)\b", user_message, flags=re.IGNORECASE):
             live_note = (
                 "⚠️ **Nota:** os dados confirmam a categoria **Música**; quando a página não explicita atuação ao vivo, confirma no detalhe do evento antes de ir."
@@ -4798,7 +4909,11 @@ class ResearcherAgent(BaseAgent):
             )
         shown_count = self._count_ranked_results(result)
         remembered_page_size = shown_count if (specific_lookup and shown_count and self._has_specific_lookup_fallback_intro(result)) else int(args["max_results"])
-        base_args = {key: value for key, value in args.items() if key not in {"max_results", "offset"}}
+        base_args = {key: value for key, value in args.items() if key not in {"max_results", "offset", "excluded_event_urls"}}
+        _, events, _ = _parse_structured_event_cards(result, language=language)
+        shown_urls = [str(event["details_url"]) for event in events if event.get("details_url")]
+        if follow_up != "more" and date_filter != previous_args.get("date_filter"):
+            seen_urls = []
         self._remember_search_context(
             domain="events",
             tool_name="search_cultural_events",
@@ -4807,8 +4922,17 @@ class ResearcherAgent(BaseAgent):
             shown_count=shown_count,
             language=language,
             source_query=user_message,
-            offset=0,
+            offset=args["offset"],
+            shown_event_urls=list(dict.fromkeys([*seen_urls, *shown_urls])),
+            event_location=location_constraint,
         )
+        if follow_up == "correction":
+            note = (
+                "A pesquisa anterior devia ter ficado limitada ao dia pedido."
+                if language == "pt" else
+                "The previous search should have been limited to the requested day."
+            )
+            result = f"{note}\n\n{result}"
         source_line = self._build_events_source_line(language)
         return f"{result}\n\n{source_line}".strip()
 
@@ -5094,6 +5218,35 @@ class ResearcherAgent(BaseAgent):
 
         return []
 
+    @staticmethod
+    def _history_source_line(raw_history: str, language: str) -> str:
+        """Cite the exact linked documents returned by historical retrieval.
+
+        Args:
+            raw_history: Evidence returned by the history tool.
+            language: Output language, either PT-PT or English.
+
+        Returns:
+            A localized source footer, or an empty string when no document URL exists.
+        """
+        links: List[str] = []
+        seen_hosts: set[str] = set()
+        for _label, url in re.findall(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)", raw_history or ""):
+            parsed = urlsplit(url)
+            host = parsed.netloc.lower().removeprefix("www.")
+            if not host or not parsed.path.strip("/") or host in seen_hosts:
+                continue
+            if re.search(r"(?:youtube|youtu\.be|facebook|instagram|tiktok|pinterest|reddit|x\.com|twitter)", host):
+                continue
+            wikipedia_host = host == "wikipedia.org" or host.endswith(".wikipedia.org")
+            label = ("Wikipédia" if language == "pt" else "Wikipedia") if wikipedia_host else host
+            links.append(f"[*{label}*]({url})")
+            seen_hosts.add(host)
+        if not links:
+            return ""
+        source, updated = ("Fonte", "Atualizado") if language == "pt" else ("Source", "Updated")
+        return f"📌 **{source}:** {' | '.join(links[:3])} | **{updated}:** {datetime.now().strftime('%H:%M')}"
+
     def _synthesize_history_answer(
         self,
         raw_history: str,
@@ -5131,6 +5284,8 @@ class ResearcherAgent(BaseAgent):
         sources: List[Tuple[str, str]] = [(source_label, "")] if source_label else []
         for label, url in [] if source_label else re.findall(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)", text):
             host = re.sub(r"^www\.", "", re.sub(r"^https?://", "", url).split("/")[0])
+            if not urlsplit(url).path.strip("/"):
+                continue
             # Video and social pages are not citable history sources.
             if re.search(r"(?:youtube|youtu\.be|facebook|instagram|tiktok|pinterest|reddit|x\.com|twitter)", host):
                 continue
@@ -5155,6 +5310,27 @@ class ResearcherAgent(BaseAgent):
             if is_pt
             else "\nIf the sources do not answer the request, write only: ANSWER: NO_ANSWER"
         )
+        instruction += (
+            "\nDistingue a construção, primeira entrada em serviço e conclusão de ampliações. "
+            "Não transfiras a data de um reservatório, anexo ou outra estrutura para o monumento pedido. "
+            "Se uma data não estiver explicitamente ligada ao objeto e à etapa pedidos, não a afirmes."
+            if is_pt else
+            "\nDistinguish construction, first operation, and completion of later extensions. "
+            "Do not transfer a reservoir's, annex's, or neighbouring structure's date to the requested monument. "
+            "If a date is not explicitly linked to the requested object and milestone, do not assert it."
+        )
+        if source_label:
+            instruction += (
+                "\nO guia é de abril de 2024. Distingue os benefícios do Lisboa Card dos benefícios de "
+                "bilhetes de operadores como Yellow Bus ou Yellow Boat. Não atribuas esses bilhetes ao cartão. "
+                "Quando descreves validade, preços ou transportes incluídos, identifica a edição do guia "
+                "e não apresentes essas condições como verificadas hoje."
+                if is_pt
+                else "\nThe guide is the April 2024 edition. Distinguish Lisboa Card benefits from benefits of "
+                "separate operator tickets such as Yellow Bus or Yellow Boat. Do not attribute those ticket "
+                "benefits to the card. For validity, prices or included transport, identify the guide edition "
+                "and do not present its conditions as verified today."
+            )
         messages = [
             SystemMessage(content=instruction),
             HumanMessage(content=f"{'Pedido' if is_pt else 'Request'}: {request or subject}\n\n{'Fontes' if is_pt else 'Sources'}:\n{text[:6000]}"),
@@ -5197,6 +5373,15 @@ class ResearcherAgent(BaseAgent):
             be read or does not answer the request, a short limitation
             instead of unrelated results.
         """
+        feature_request = bool(re.search(
+            r"(?i)\b(?:dura[cç][aã]o|dura[cç][oõ]es|duration|validade|validity|horas?|hours?|"
+            r"vers[oõ]es|versions?|transportes?|transport|metro|trams?|el[eé]tricos?|comboios?|trains?)\b",
+            request,
+        ))
+        if feature_request:
+            # The foreword describes the card itself. Other guide pages also
+            # advertise 24/48-hour third-party tickets with different benefits.
+            query = f"Lisboa Card foreword introduction sold Adult Child versions 24h 48h 72h includes public transport. {query}"
         self._record_tool_call("search_lisbon_knowledge", {"query": query, "collections": "guide"})
         passages = search_guide_passages(query, max_results=4)
         text = "\n\n".join(f"[p. {passage['page']}] {passage['text']}" for passage in passages)
@@ -5351,24 +5536,30 @@ class ResearcherAgent(BaseAgent):
         if language == "pt":
             return (
                 f"### 📚 Contexto histórico: {cleaned_subject}\n\n"
-                "✅ **Resposta direta:** não consegui obter uma síntese histórica suficientemente limpa "
-                "para este pedido sem arriscar publicar excertos crus. Pede um monumento, bairro ou "
-                "período mais específico para eu tentar novamente com melhor grounding."
+                "✅ **Resposta direta:** não consegui confirmar esta informação nas fontes consultadas. "
+                "Se tiveres uma fonte oficial ou um período específico em mente, indica-o para restringir a pesquisa."
             )
         return (
             f"### 📚 Historical Context: {cleaned_subject}\n\n"
-            "✅ **Direct answer:** I could not obtain a sufficiently clean historical synthesis "
-            "for this request without risking raw snippet leakage. Ask for a more specific "
-            "monument, neighbourhood, or period and I can try again with stronger grounding."
+            "✅ **Direct answer:** I could not confirm this information in the consulted sources. "
+            "If you have an official source or a specific period in mind, share it to narrow the search."
         )
 
     @staticmethod
-    def _extend_place_source_line_with_history(source_line: str) -> str:
-        """Add the historical-context source to a VisitLisboa place footer."""
-        addition = "[*Wikipedia*](https://www.wikipedia.org/)"
-        if addition in source_line:
+    def _extend_place_source_line_with_history(source_line: str, history_source_line: str) -> str:
+        """Merge exact historical document links into the existing place footer."""
+        additions = [
+            match.group(0) for match in re.finditer(r"\[[^\]]+\]\(https?://[^)\s]+\)", history_source_line)
+            if match.group(0) not in source_line
+        ]
+        if not additions:
             return source_line
-        return f"{source_line} | {addition}" if source_line else addition
+        if not source_line:
+            return history_source_line
+        return re.sub(
+            r"(?= \| \*\*(?:Atualizado|Updated):\*\*)|$",
+            lambda match: " | " + " | ".join(additions), source_line, count=1,
+        )
 
     def _build_place_history_section(
         self,
@@ -5376,17 +5567,17 @@ class ResearcherAgent(BaseAgent):
         user_message: str,
         result: str,
         language: str,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, str]:
         """Fetch and format a concise historical context section for a specific place.
 
         Returns:
-            A tuple with the formatted section and whether an external history source was
-            queried. Curated facts are intentionally not attributed to the web footer.
+            A tuple with the formatted section and its external source footer.
+            Curated facts are intentionally not attributed to the web footer.
         """
         if not subject or not self._should_add_place_history_context(user_message, result):
-            return "", False
+            return "", ""
         canonical_subject = self._extract_primary_place_title(result) or subject
-        used_external_history_source = False
+        external_history_source = ""
         compact_history = ""
 
         knowledge_tool = self._get_tool_by_name("search_lisbon_knowledge")
@@ -5409,7 +5600,7 @@ class ResearcherAgent(BaseAgent):
         if not compact_history:
             history_tool = self._get_tool_by_name("search_history_culture")
             if not history_tool:
-                return "", False
+                return "", ""
             raw_history = str(
                 self._invoke_tool(
                     history_tool,
@@ -5418,11 +5609,13 @@ class ResearcherAgent(BaseAgent):
                 )
             ).strip()
             compact_history = self._compact_history_result(raw_history, language, canonical_subject)
-            used_external_history_source = bool(compact_history)
+            external_history_source = self._history_source_line(raw_history, language)
+            if not external_history_source:
+                compact_history = ""
         if not compact_history:
-            return "", False
+            return "", ""
         heading = f"### 📜 Factos Históricos de {canonical_subject}" if language == "pt" else f"### 📜 Historical Facts About {canonical_subject}"
-        return f"---\n\n{heading}\n\n{compact_history}", used_external_history_source
+        return f"---\n\n{heading}\n\n{compact_history}", external_history_source
 
     @staticmethod
     def _maybe_answer_after_hours_culture_query(user_message: str, language: str) -> Optional[str]:
@@ -5882,7 +6075,7 @@ class ResearcherAgent(BaseAgent):
                         source_query=user_message,
                         offset=0,
                     )
-                    history_section, used_external_history_source = self._build_place_history_section(
+                    history_section, external_history_source = self._build_place_history_section(
                         place_focus_query,
                         user_message,
                         exact_result,
@@ -5900,8 +6093,8 @@ class ResearcherAgent(BaseAgent):
                         language,
                     )
                     if history_section:
-                        if used_external_history_source:
-                            source_line = self._extend_place_source_line_with_history(source_line)
+                        if external_history_source:
+                            source_line = self._extend_place_source_line_with_history(source_line, external_history_source)
                         return f"{exact_result}\n\n{history_section}\n\n{source_line}".strip()
                     return f"{exact_result}\n\n{source_line}".strip()
 
@@ -5915,6 +6108,12 @@ class ResearcherAgent(BaseAgent):
                     "max_results": 5,
                     "language": language,
                 }
+                if self._service_type_identity(service_type) == "libraries" and re.search(
+                    r"\b(?:p[uú]blic[oa]s?|municipa(?:l|is)|public|municipal)\b",
+                    user_message,
+                    flags=re.IGNORECASE,
+                ):
+                    service_args["public_only"] = True
                 if nearby_location:
                     service_args["near_location_name"] = nearby_location
                 category_hint = self._service_category_for_type(service_type)
@@ -6249,6 +6448,12 @@ class ResearcherAgent(BaseAgent):
                         "max_results": 5,
                         "language": language,
                     }
+                    if self._service_type_identity(service_type) == "libraries" and re.search(
+                        r"\b(?:p[uú]blic[oa]s?|municipa(?:l|is)|public|municipal)\b",
+                        user_message,
+                        flags=re.IGNORECASE,
+                    ):
+                        args["public_only"] = True
                     if nearby_location:
                         args["near_location_name"] = nearby_location
                     category_hint = self._service_category_for_type(service_type)
@@ -6322,8 +6527,12 @@ class ResearcherAgent(BaseAgent):
 
         if any(keyword in message_lower for keyword in history_keywords) or self._is_history_culture_query(user_message):
             subject = self._extract_history_culture_subject(user_message) or user_message
+            asks_specific_fact = bool(re.search(
+                r"\b(?:quem|quando|who|when)\b",
+                self._normalize_for_deterministic_routing(user_message),
+            ))
             knowledge_tool = self._get_tool_by_name("search_lisbon_knowledge")
-            if knowledge_tool:
+            if knowledge_tool and not asks_specific_fact:
                 raw_knowledge = str(
                     self._invoke_tool(
                         knowledge_tool,
@@ -6352,25 +6561,23 @@ class ResearcherAgent(BaseAgent):
                 raw_history = str(
                     self._invoke_tool(
                         tool,
-                        {"query": subject, "language": language},
+                        {"query": user_message if asks_specific_fact else subject, "language": language},
                         tool_name="search_history_culture",
                     )
                 )
+                if asks_specific_fact:
+                    return self._synthesize_history_answer(
+                        raw_history, subject, language, request=user_message,
+                    ) or self._clean_history_limitation_response(subject, language)
                 compact_history = self._compact_history_result(raw_history, language, subject)
                 if compact_history:
-                    has_external_source = bool(
-                        re.search(r"https?://", raw_history, flags=re.IGNORECASE)
-                    )
-                    timestamp = datetime.now().strftime("%H:%M")
                     if language == "pt":
                         heading = f"### 📚 Contexto histórico: {subject}"
-                        source = f"📌 **Fonte:** [*Wikipédia*](https://www.wikipedia.org/) | **Atualizado:** {timestamp}"
                     else:
                         heading = f"### 📚 Historical Context: {subject}"
-                        source = f"📌 **Source:** [*Wikipedia*](https://www.wikipedia.org/) | **Updated:** {timestamp}"
-                    if has_external_source:
+                    source = self._history_source_line(raw_history, language)
+                    if source:
                         return f"{heading}\n\n{compact_history}\n\n{source}"
-                    return f"{heading}\n\n{compact_history}"
                 return self._clean_history_limitation_response(subject, language)
 
         if any(keyword in message_lower for keyword in event_keywords):
@@ -9217,8 +9424,16 @@ class ResearcherAgent(BaseAgent):
         )
         if not (any(term in normalized for term in card_terms) and any(term in normalized for term in benefit_terms)):
             return False
+        if re.search(r"\b(?:guia (?:do )?lisboa card|(?:lisboa|lisbon) card guide)\b", normalized):
+            return False
         subject = cls._extract_lisboa_card_subject(user_message).strip()
         if not subject or subject.lower() == user_message.strip().lower():
+            return False
+        if re.match(
+            r"(?:(?:the|o|a|os|as)\s+)?(?:ferr(?:y|ies)|transporte fluvial|travessia fluvial|"
+            r"barco\s+(?:para|ate))\b",
+            cls._normalize_for_deterministic_routing(subject),
+        ):
             return False
         generic_only = re.compile(
             r"^(?:what|which|whats|quais|qual|quanto|quantos|quanta|quantas|how|why|where|when|tem|h[áa]|"
@@ -9627,6 +9842,11 @@ class ResearcherAgent(BaseAgent):
         """Extract the likely subject from a history/culture lookup query."""
         query = (user_message or "").strip()
         for pattern in (
+            r"(?i)^\s*(?:sobre|about)\s+(?P<subject>.+?),\s*(?:quem|quando|who|when)\b",
+            r"(?i)^.*?\bquem\s+(?:mandou\s+)?(?:construir|construiu|fundou|inaugurou)\s+(?:(?:o|a|os|as)\s+)?(?P<subject>.+?)(?:\s+e\s+porqu[eê])?[?.!]*$",
+            r"(?i)^.*?\bquando\s+(?:(?:ficou|foi)\s+)?(?:conclu[ií]d[oa]|constru[ií]d[oa]|fundad[oa]|inaugurad[oa]|terminad[oa]|entrou\s+em\s+funcionamento)\s+(?:(?:o|a)\s+)?(?P<subject>.+)[?.!]*$",
+            r"(?i)^.*?\bwho\s+(?:built|commissioned|founded|inaugurated)\s+(?:the\s+)?(?P<subject>.+?)(?:\s+and\s+why)?[?.!]*$",
+            r"(?i)^.*?\bwhen\s+was\s+(?:the\s+)?(?P<subject>.+?)\s+(?:built|completed|finished|founded|inaugurated|opened)[?.!]*$",
             r"(?i)^.*?\bfala[- ]?me\s+(?:da|do|de|sobre\s+a|sobre\s+o)?\s*hist[oó]ria\s+(?:de|do|da|dos|das|sobre)?\s*(?P<subject>.+)$",
             r"(?i)^.*?\bhist[oó]ria\s+(?:de|do|da|dos|das|sobre)\s+(?P<subject>.+)$",
             r"(?i)^.*?\bhistory\s+(?:of|about)\s+(?P<subject>.+)$",
@@ -9695,6 +9915,12 @@ class ResearcherAgent(BaseAgent):
             subject,
         )
         subject = re.sub(r"(?i)^\s*o\s+que\s+era\s+", "", subject)
+        subject = re.sub(
+            r"(?i)\s*,?\s+(?:com\s+(?:as\s+)?(?:fontes|refer[eê]ncias)|"
+            r"(?:with|including)\s+(?:sources|references|citations))\s*$",
+            "",
+            subject.strip(" .?!"),
+        )
         subject = re.sub(r"\s+", " ", subject).strip(" .?!")
         return subject or query
 
@@ -9970,6 +10196,17 @@ class ResearcherAgent(BaseAgent):
                     user_query=user_message,
                     language=language,
                 ))
+            search_context = getattr(self, "_last_search_context", None) or {}
+            if search_context.get("domain") == "events":
+                event_follow_up = self._event_follow_up_kind(user_message)
+                if event_follow_up in {"refine", "correction", "named"}:
+                    response = self._run_direct_event_lookup(user_message, language, follow_up=event_follow_up)
+                    return self._remember_deterministic_response_for_retry(user_message, finalize_worker_response(
+                        response,
+                        agent_name="researcher",
+                        user_query="eventos" if language == "pt" else "events",
+                        language=language,
+                    ))
 
         # Conversational recall fast-path: if the user is asking us to recall
         # something we already mentioned (e.g. "Qual foi o restaurante que
@@ -10123,28 +10360,33 @@ class ResearcherAgent(BaseAgent):
                 print("      [RESEARCHER] Using deterministic history/culture lookup...")
 
             subject = self._extract_history_culture_subject(user_message) or user_message
+            asks_specific_fact = bool(re.search(
+                r"\b(?:quem|quando|who|when)\b",
+                self._normalize_for_deterministic_routing(user_message),
+            ))
             history_tool = self._get_tool_by_name("search_history_culture")
             if history_tool:
                 raw_history = str(
                     self._invoke_tool(
                         history_tool,
-                        {"query": subject, "language": language},
+                        {"query": user_message if asks_specific_fact else subject, "language": language},
                         tool_name="search_history_culture",
                     )
                 ).strip()
-                synthesized = self._synthesize_history_answer(raw_history, subject, language)
-                compact_history = "" if synthesized else self._compact_history_result(raw_history, language, subject)
+                synthesized = self._synthesize_history_answer(raw_history, subject, language, request=user_message)
+                compact_history = (
+                    self._compact_history_result(raw_history, language, subject)
+                    if not synthesized and not asks_specific_fact else ""
+                )
                 if synthesized:
                     response = synthesized
                 elif compact_history:
-                    timestamp = datetime.now().strftime("%H:%M")
                     heading = f"### 📚 Contexto histórico: {subject}" if language == "pt" else f"### 📚 Historical Context: {subject}"
-                    source = (
-                        f"📌 **Fonte:** [*Wikipédia*](https://www.wikipedia.org/) | **Atualizado:** {timestamp}"
-                        if language == "pt"
-                        else f"📌 **Source:** [*Wikipedia*](https://www.wikipedia.org/) | **Updated:** {timestamp}"
+                    source = self._history_source_line(raw_history, language)
+                    response = (
+                        f"{heading}\n\n{compact_history}\n\n{source}"
+                        if source else self._clean_history_limitation_response(subject, language)
                     )
-                    response = f"{heading}\n\n{compact_history}\n\n{source}"
                 else:
                     response = self._clean_history_limitation_response(subject, language)
             else:

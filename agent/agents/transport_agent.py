@@ -206,6 +206,12 @@ def _append_generic_service_area_note(
 def _strip_endpoint_mode_clauses(value: str) -> str:
     """Remove transport-mode constraints accidentally captured as place text."""
     cleaned = str(value or "").strip()
+    card_clauses = list(re.finditer(
+        r"(?i)\s+(?:e|and)\s+(?=[^?!.;]*\b(?:lisboa|lisbon)\s+card\b)",
+        cleaned,
+    ))
+    if card_clauses:
+        cleaned = cleaned[:card_clauses[-1].start()].strip()
     mode_terms = (
         r"metro|autocarros?|bus(?:es)?|el[eé]tricos?|trams?|comboios?|trains?|cp|carris"
     )
@@ -2337,14 +2343,16 @@ def _drop_live_departures_for_another_day(response: str, user_message: str, lang
     now = lisbon_now()
     another_day = bool(match) and plan_date(PlanBrief(day=match.group(0)), now.date()) != now.date()
     later_tonight = bool(re.search(r"\b(?:a noite|esta noite|tonight|at night)\b", normalized_message)) and now.hour < 18
-    if not response or not (another_day or later_tonight):
-        return response
     is_cp_response = bool(
         re.search(
             r"\b(?:cp|comboio|suburban/aml|linha de (?:sintra|cascais|azambuja|sado))\b",
             _normalize_token(response),
         )
     )
+    requested_cp_clock = _extract_requested_departure_clock(user_message) if is_cp_response else None
+    # CP's current route tool looks up departures from now, not a supplied clock.
+    if not response or not (another_day or later_tonight or requested_cp_clock):
+        return response
     line_match = re.search(
         r"\*\*(?:Linha|Linhas|Line|Lines):\*\*\s*([^\n]+)", response, flags=re.IGNORECASE
     )
@@ -2397,6 +2405,14 @@ def _drop_live_departures_for_another_day(response: str, user_message: str, lang
         if language == "pt"
         else "ℹ️ Live departures only apply to leaving now; for the time of your trip, check the timetable with the operator."
     )
+    if requested_cp_clock:
+        note = (
+            f"ℹ️ As partidas em tempo real não confirmam a viagem às **{requested_cp_clock}**; "
+            "confirma o horário para a data e hora pedidas no operador."
+            if language == "pt" else
+            f"ℹ️ Live departures do not confirm travel at **{requested_cp_clock}**; "
+            "check the requested date and time with the operator."
+        )
     if note in cleaned:
         return cleaned.strip()
     source = re.search(r"(?m)^📌\s+\*\*(?:Fonte|Source):\*\*.*$", cleaned)
@@ -4359,6 +4375,12 @@ def _build_carris_surface_route_response(
     return "\n".join(parts).strip()
 
 
+def _metropolitana_result_is_area_candidate(text: str) -> bool:
+    """Distinguish area membership from a route with confirmed stop order."""
+    normalized = (text or "").lower()
+    return "carris metropolitana area candidates:" in normalized or "broad carris metropolitana candidates:" in normalized
+
+
 def _clean_metropolitana_direct_bus_block(text: str) -> str:
     """Removes wrapper lines from Carris Metropolitana direct-bus output for embedding in summaries."""
     cleaned_lines: List[str] = []
@@ -4371,6 +4393,7 @@ def _clean_metropolitana_direct_bus_block(text: str) -> str:
         if (
             stripped.startswith("🚌 **Autocarros:")
             or stripped.startswith("🚌 **Buses:")
+            or stripped.startswith(("🚌 **Carris Metropolitana area candidates:", "🚌 **Broad Carris Metropolitana candidates:"))
             or re.match(r"^#{1,6}\s+🚌\s+\*\*Carris Metropolitana:", stripped)
         ):
             continue
@@ -4415,6 +4438,33 @@ def _localize_metropolitana_direct_bus_block(text: str, language: str) -> str:
         return text
 
     localized = text
+    localized = re.sub(
+        r"\b(\d+)\s+lines serving both areas\b", r"\1 linhas que servem ambas as áreas",
+        localized, flags=re.IGNORECASE,
+    )
+    localized = re.sub(
+        r"^\.\.\.\s+and\s+(\d+)\s+more candidate lines:", r"... e mais \1 linhas candidatas:",
+        localized, flags=re.IGNORECASE | re.MULTILINE,
+    )
+    localized = localized.replace(
+        "These locality matches do not confirm boarding/alighting stops, direction or departures. "
+        "Give a street or stop for a precise route.",
+        "Estas correspondências por localidade não confirmam paragens de entrada/saída, sentido ou partidas. "
+        "Indica uma rua ou paragem para obter uma rota precisa.",
+    )
+    localized = localized.replace(
+        "I found lines serving both requested municipalities/areas, but not enough stop-level evidence "
+        "to call them direct door-to-door options. Use a specific stop or street for a precise board/alight route.",
+        "Encontrei linhas que servem os municípios ou áreas pedidos, mas faltam paragens confirmadas para indicar "
+        "uma viagem direta. Indica uma rua ou paragem para confirmar onde entrar e sair.",
+    )
+    for source, target in (
+        ("**Terminals:**", "**Terminais:**"),
+        ("**Localities:**", "**Localidades:**"),
+        ("**Municipalities:**", "**Municípios:**"),
+        ("**Line ", "**Linha "),
+    ):
+        localized = localized.replace(source, target)
     localized = re.sub(
         r"\b(\d+)\s+direct route option\(s\) found\b",
         lambda match: (
@@ -7604,6 +7654,37 @@ def _build_deterministic_metro_route_response(
     )
     from tools.transport_api import get_route_between_stations
 
+    requested_clock = _extract_requested_departure_clock(user_message)
+    if requested_clock:
+        from tools.utils import lisbon_now
+
+        hour, minute = (int(value) for value in requested_clock.split(":"))
+        requested_context = get_metro_regular_service_context(
+            lisbon_now().replace(hour=hour, minute=minute), language=language,
+        )
+        # The operator allows entry until the published closing time.
+        close_clock = requested_context["regular_window"].split("-")[-1]
+        if not requested_context["is_regular_service_open"] and requested_clock != close_clock:
+            regular_window = requested_context["regular_window"]
+            if language == "pt":
+                return (
+                    f"### 🚇 **{endpoints[0]} → {endpoints[1]}**\n\n"
+                    f"✅ **Resposta direta:** às **{requested_clock}**, o Metro está fora do horário regular "
+                    f"de funcionamento (**{regular_window}**). Não consigo confirmar esta viagem de Metro "
+                    "para a hora pedida.\n\n---\n\n"
+                    "- Confirma no operador se foi anunciada uma operação especial para essa data.\n\n"
+                    f"📌 **Fonte:** [*Metro de Lisboa*](https://www.metrolisboa.pt/viajar/horarios-e-frequencias/) "
+                    f"| **Atualizado:** {lisbon_now().strftime('%H:%M')}"
+                )
+            return (
+                f"### 🚇 **{endpoints[0]} → {endpoints[1]}**\n\n"
+                f"✅ **Direct answer:** at **{requested_clock}**, Metro is outside regular operating hours "
+                f"(**{regular_window}**). I cannot confirm this Metro journey at the requested time.\n\n---\n\n"
+                "- Check with the operator whether special service has been announced for that date.\n\n"
+                f"📌 **Source:** [*Metro de Lisboa*](https://www.metrolisboa.pt/en/travel/timetables-and-frequency/) "
+                f"| **Updated:** {lisbon_now().strftime('%H:%M')}"
+            )
+
     try:
         route_result = str(
             get_route_between_stations.invoke(
@@ -7992,6 +8073,18 @@ def _build_deterministic_route_tool_response(user_message: str, language: Option
 
     if _normalize_token(endpoints[0]) == _normalize_token(endpoints[1]):
         return route_result
+
+    if "Direct Train Route Available" in route_result and not _query_has_route_mode_constraints(user_message):
+        from tools.cp_api import plan_train_trip
+
+        train_args = {"origin": endpoints[0], "destination": endpoints[1]}
+        try:
+            train_result = str(plan_train_trip.invoke(train_args)).strip()
+        except Exception as exc:
+            logger.warning("Direct CP route lookup failed: %s", exc)
+            train_result = ""
+        if train_result and not _tool_result_indicates_no_match(train_result):
+            return _format_cp_trip_result(train_args, train_result, language, user_message)
 
     is_metro_route = _route_result_uses_metro(route_result)
     fastest_requested = bool(
@@ -8970,9 +9063,8 @@ class TransportAgent(BaseAgent):
         matches lines by served localities and has high recall. Committing to
         only one tool (per ``prefer_metropolitana``) produced false
         "no direct bus" answers for broad-municipality pairs that the other tool
-        answers correctly. This tries the preferred tool first and falls back to
-        the other when the first reports no direct match, mirroring the worker
-        prompt's "call both before concluding there is no bus option" rule.
+        answers correctly. Try the other tool when there is no precise route,
+        preferring confirmed stop-level evidence over shared area membership.
 
         Args:
             origin: Origin location name.
@@ -8980,8 +9072,8 @@ class TransportAgent(BaseAgent):
             prefer_metropolitana: Whether the suburban/precise tool is preferred.
 
         Returns:
-            str: The first matched tool result, or the first non-empty result
-            (preserving the downstream "no match" message) when neither matches.
+            str: A confirmed journey, an area candidate when available, or the
+            first non-empty result when neither tool finds a match.
         """
         preferred = "find_bus_routes" if prefer_metropolitana else "find_direct_bus_lines"
         fallback = "find_direct_bus_lines" if prefer_metropolitana else "find_bus_routes"
@@ -9000,9 +9092,12 @@ class TransportAgent(BaseAgent):
                 ).strip()
             except Exception:
                 continue
-            if result and not _tool_result_indicates_no_match(result):
+            if result and not _tool_result_indicates_no_match(result) and not _metropolitana_result_is_area_candidate(result):
                 return result
-            first_result = first_result or result
+            if _metropolitana_result_is_area_candidate(result):
+                first_result = result
+            else:
+                first_result = first_result or result
         return first_result
 
     def _build_cp_leg_without_metro_access_limitation(
@@ -9727,7 +9822,7 @@ class TransportAgent(BaseAgent):
                 tool_name="find_direct_bus_lines",
             )
         ).strip()
-        has_precise_direct_line = "direct line" in direct_result.lower() and "broad carris metropolitana candidates" not in direct_result.lower()
+        has_precise_direct_line = "direct line" in direct_result.lower() and not _metropolitana_result_is_area_candidate(direct_result)
         line_id = _extract_first_metropolitana_line_id(direct_result) if has_precise_direct_line else None
 
         alerts_result = ""
@@ -11507,6 +11602,22 @@ class TransportAgent(BaseAgent):
                     build_source_line=self._build_transport_source_line,
                 )
 
+            if _metropolitana_result_is_area_candidate(cleaned_result):
+                direct_answer = (
+                    "Encontrei linhas que servem ambas as áreas; indica uma rua ou paragem para confirmar a viagem."
+                    if language == "pt" else
+                    "I found lines serving both areas; give a street or stop to confirm the journey."
+                )
+                body = _localize_metropolitana_direct_bus_block(
+                    _clean_metropolitana_direct_bus_block(cleaned_result), language,
+                )
+                label = "Resposta direta" if language == "pt" else "Direct answer"
+                return (
+                    f"### 🚌 **{origin} → {destination}**\n\n"
+                    f"✅ **{label}:** {direct_answer}\n\n---\n\n{body}\n\n"
+                    + self._build_transport_source_line(language, ["[*Carris Metropolitana*](https://www.carrismetropolitana.pt)"])
+                )
+
             filtered_lines: List[str] = []
             direct_count: int | None = None
             for raw_line in cleaned_result.splitlines():
@@ -12361,7 +12472,10 @@ class TransportAgent(BaseAgent):
                 else f"### 🚌 Opções apenas de autocarro para {origin_display} → {destination_display}"
             )
             option_count = _count_formatted_carris_options(urban_bus_markdown)
-            if metropolitan_block and metropolitan_result and not _tool_result_indicates_no_match(metropolitan_result):
+            area_candidates_only = bool(
+                not urban_bus_markdown and _metropolitana_result_is_area_candidate(metropolitan_result)
+            )
+            if metropolitan_block and metropolitan_result and not _tool_result_indicates_no_match(metropolitan_result) and not area_candidates_only:
                 option_count += max(1, _count_formatted_carris_options(metropolitan_block))
             asks_other_same_mode = bool(
                 re.search(
@@ -12374,7 +12488,13 @@ class TransportAgent(BaseAgent):
                     _normalize_token(user_message),
                 )
             )
-            if asks_other_same_mode and option_count <= 1:
+            if area_candidates_only:
+                direct_line = (
+                    "✅ **Resposta direta:** encontrei linhas que servem ambas as áreas, mas preciso de uma rua ou paragem para confirmar a viagem."
+                    if language == "pt" else
+                    "✅ **Direct answer:** I found lines serving both areas, but need a street or stop to confirm the journey."
+                )
+            elif asks_other_same_mode and option_count <= 1:
                 direct_line = (
                     f"✅ **Direct answer:** I found only **one confirmed bus option** between **{origin_display}** and **{destination_display}** in the available operator data; I will not invent other lines."
                     if language != "pt"
@@ -12394,7 +12514,7 @@ class TransportAgent(BaseAgent):
             if recommended_option and not (asks_other_same_mode and option_count <= 1):
                 # The best option (and its next departure) is the direct answer.
                 direct_line, recommended_option = _direct_line_from_recommended_option(recommended_option, language)
-            elif metropolitan_direct and not recommended_option:
+            elif metropolitan_direct and not recommended_option and not area_candidates_only:
                 direct_line = f"✅ **{'Resposta direta' if language == 'pt' else 'Direct answer'}:** {metropolitan_direct}"
             response_parts = [intro, "", direct_line]
             if recommended_option:
@@ -13661,7 +13781,10 @@ class TransportAgent(BaseAgent):
                     f"{finalized}\n\n"
                     f"{self._build_transport_source_line(language, [source_links[op] for op in operators_used if op in source_links])}"
                 ).strip()
-        elif _query_asks_cp_airport_access(user_message):
+        elif _query_asks_cp_airport_access(user_message) or re.search(
+            r"https://www\.metrolisboa\.pt/(?:viajar/horarios-e-frequencias|en/travel/timetables-and-frequency)/",
+            finalized,
+        ):
             pass
         else:
             finalized = _strip_transport_source_lines(finalized)

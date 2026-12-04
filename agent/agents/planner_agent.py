@@ -6,6 +6,7 @@
 #   into coherent travel plans.
 # ==========================================================================
 
+import json
 import logging
 import re
 import unicodedata
@@ -36,7 +37,7 @@ from agent.planning import (
     render_plan_markdown,
     validate_plan_draft,
 )
-from agent.planning.brief import PlanBrief, plan_brief_from_context
+from agent.planning.brief import PlanBrief, plan_brief_from_context, plan_date
 from agent.planning.compose import (
     clean_plan_notes,
     curate_block_details,
@@ -51,6 +52,9 @@ from agent.planning.compose import (
     order_blocks_by_time,
     other_event_options,
     plan_sources,
+    preserve_plan_times,
+    preserved_stop_times,
+    summarize_plan_days,
     repair_messages,
     resolve_plan_legs,
 )
@@ -586,6 +590,13 @@ def _requested_anchor_time_constraints(user_message: str) -> List[tuple[str, str
 
     time_re = r"(?P<time>\d{1,2}(?:[:hH]\d{0,2})?)"
     patterns = [
+        (
+            r"\b(?:as|às|at)\s+"
+            + time_re
+            + r"\s+(?:quero|queremos|i\s+want(?:\s+to\s+visit)?|we\s+want(?:\s+to\s+visit)?)\s+"
+            r"(?:(?:o|a|os|as|the)\s+)?(?P<place>[^,.;]+?)"
+            r"(?=\s+(?:e\s+(?:as|às)|and\s+at)\s+\d|[,.;]|$)"
+        ),
         (
             r"\b(?:pass(?:a(?:r|ndo)?|e(?:m)?)|visita(?:r|ndo)?|visite(?:m)?|visit|stop(?:ping)?|via)\s+"
             r"(?:(?:por|pelo|pela|em|no|na|at)\s+)?(?P<place>[^,.;]+?)\s+"
@@ -13944,6 +13955,16 @@ class PlannerAgent(BaseAgent):
         evidence = drop_closed_cards(drop_operator_cards(drop_topic_cards(evidence, brief), brief), brief)
         if not any(card.kind not in {"weather", "transport"} for card in evidence.cards):
             return ""
+        if brief.days == 1:
+            requested_times = dict(_requested_anchor_time_constraints(user_message))
+            if requested_times:
+                times = preserved_stop_times(conversation_context)
+                previous_day = times.get("1") if isinstance(times.get("1"), dict) else {}
+                times["1"] = {**previous_day, **requested_times}
+                context_body = re.sub(r"(?m)^PRESERVED_STOP_TIMES_JSON:[^\n]*\n?", "", conversation_context)
+                conversation_context = (
+                    "PRESERVED_STOP_TIMES_JSON: " + json.dumps(times, ensure_ascii=False) + "\n" + context_body
+                )
         messages = build_brief_plan_messages(
             user_message=user_message,
             language=language,
@@ -14001,8 +14022,15 @@ class PlannerAgent(BaseAgent):
         draft = drop_closed_stops(draft, evidence, brief, language)
         if not draft.blocks:
             return render_plan_markdown(draft, sources=plan_sources(draft, evidence), language=language, infer_missing_walks=False).strip()
-        draft = resolve_plan_legs(draft, evidence, brief, self.leg_resolver, language)
+        draft = preserve_plan_times(draft, evidence, conversation_context, language, brief=brief)
+        draft = order_blocks_by_time(draft)
+        draft = resolve_plan_legs(
+            draft, evidence, brief, self.leg_resolver, language,
+            conversation_context=conversation_context,
+        )
+        draft = preserve_plan_times(draft, evidence, conversation_context, language, brief=brief, check_changes=True)
         draft = label_meal_stops(draft, evidence, language)
+        draft = summarize_plan_days(draft, brief, language)
         # Checked on the final plan: a named place closed that day, or a
         # requested stop type still missing after the repair round, is stated,
         # not silently dropped.
@@ -14017,11 +14045,15 @@ class PlannerAgent(BaseAgent):
             draft.other_options = other_event_options(draft, evidence, language)
         # The renderer owns the final Markdown; the legacy post-QA guard was
         # written for free-form answers and would rewrite this one.
+        from tools.utils import lisbon_now
+
         return render_plan_markdown(
             draft,
             sources=plan_sources(draft, evidence),
             language=language,
             infer_missing_walks=False,
+            # Number undated days without presenting assumed calendar dates.
+            start_date=plan_date(brief, lisbon_now().date()) if brief.day else None,
         ).strip()
 
     def _get_runtime_system_prompt(self, language: str) -> str:

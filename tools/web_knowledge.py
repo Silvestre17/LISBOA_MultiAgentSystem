@@ -26,7 +26,6 @@ import sys
 
 import requests
 import wikipedia
-from langchain_community.tools import DuckDuckGoSearchRun
 from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_community.utilities import DuckDuckGoSearchAPIWrapper
 from langchain_core.tools import tool
@@ -457,14 +456,20 @@ def _search_duckduckgo(query: str, live_query: bool = False) -> tuple[Optional[s
     try:
         # standardizing usage via wrapper for clarity/control
         wrapper = DuckDuckGoSearchAPIWrapper(backend="html")
-        ddg_tool = DuckDuckGoSearchRun(api_wrapper=wrapper)
-
-        result = ddg_tool.invoke(query)
-
-        if not result:
+        results = wrapper.results(query, max_results=wrapper.max_results)
+        passages = []
+        for result in results:
+            url = str(result.get("link") or "").strip()
+            snippet = str(result.get("snippet") or "").strip()
+            domain = _extract_domain(url)
+            if not domain or not url.startswith(("https://", "http://")) or not snippet:
+                continue
+            safe_url = url.replace("(", "%28").replace(")", "%29")
+            passages.append(f"### [{domain}]({safe_url})\n{snippet}")
+        if not passages:
             return None, False
 
-        result_text = f"[Resultados DuckDuckGo para '{query}']\n\n{result}"
+        result_text = f"[Resultados DuckDuckGo para '{query}']\n\n" + "\n\n".join(passages)
         if not live_query:
             return result_text, False
 
@@ -509,6 +514,8 @@ def _search_wikipedia(query: str, language: str = "pt") -> Optional[str]:
 
     if search_results:
         page_title = search_results[0]
+        if not (_title_tokens(query) & _title_tokens(page_title)):
+            return None
         rest_result = _fetch_wikipedia_rest_summary(page_title, normalized_language)
         if rest_result:
             return rest_result
@@ -522,6 +529,8 @@ def _search_wikipedia(query: str, language: str = "pt") -> Optional[str]:
             return None
 
         page_title = search_results[0]
+        if not (_title_tokens(query) & _title_tokens(page_title)):
+            return None
 
         # Get the page object
         page = wikipedia.page(page_title, auto_suggest=False)

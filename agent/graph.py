@@ -15,7 +15,8 @@ import re
 import unicodedata
 import time as time_module
 from concurrent.futures import as_completed
-from datetime import datetime
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Set
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -1686,6 +1687,8 @@ class MultiAgentAssistant:
             return False
         if not re.match(r"^(?:e|tambem|tambem|entao|agora|mais|ainda)\b", folded):
             return False
+        if re.match(r'^\s*e\s+(?:o|a|os|as)\s+(?:[^"“?]{0,40}\s+)?["“]', message, re.IGNORECASE):
+            return True
         return bool(
             re.search(
                 r"\b(?:guarda[-\s]?chuva|casaco|chapeu|bone|protetor|protector|"
@@ -3638,7 +3641,8 @@ class MultiAgentAssistant:
                         mode_hint=mode_hint,
                         language=language,
                     )
-                rewritten = self._append_transport_temporal_phrase(rewritten, message)
+                temporal_phrase = self._extract_transport_temporal_phrase(message) or str(route.get("time") or "")
+                rewritten = self._append_transport_temporal_phrase(rewritten, temporal_phrase)
                 return {
                     "message": rewritten,
                     "agents": ["transport"],
@@ -3807,7 +3811,7 @@ class MultiAgentAssistant:
         if not text:
             return ""
         clock_match = re.search(
-            r"(?i)\b(?P<phrase>(?:hoje|amanh[ãa]|tomorrow|today|logo|esta\s+noite|"
+            r"(?i)\b(?P<phrase>(?:depois\s+de\s+amanh[ãa]|day\s+after\s+tomorrow|hoje|amanh[ãa]|tomorrow|today|logo|esta\s+noite|"
             r"esta\s+tarde|tonight|this\s+(?:morning|afternoon|evening))?\s*"
             r"(?:[àaá]s|pelas|por\s+volta\s+das|cerca\s+das|at|around|by)\s+"
             r"\d{1,2}(?:\s*[:hH]\s*\d{2})?\s*(?:h|horas?|am|pm)?\b)",
@@ -3817,7 +3821,8 @@ class MultiAgentAssistant:
             return re.sub(r"\s+", " ", clock_match.group("phrase")).strip()
         daypart_match = re.search(
             r"(?i)\b(?P<phrase>a\s+noite|à\s+noite|esta\s+noite|tonight|at\s+night|"
-            r"amanh[ãa]|tomorrow|mais\s+tarde|later)\b",
+            r"depois\s+de\s+amanh[ãa]|day\s+after\s+tomorrow|"
+            r"amanh[ãa]|tomorrow|hoje|today|mais\s+tarde|later)\b",
             text,
         )
         return re.sub(r"\s+", " ", daypart_match.group("phrase")).strip() if daypart_match else ""
@@ -4278,6 +4283,18 @@ class MultiAgentAssistant:
             )
         }
 
+    def _researcher_used_only_event_search(self) -> bool:
+        """Check whether this turn's event answer came straight from the catalogue."""
+        researcher = self.agents.get("researcher")
+        if not researcher:
+            return False
+        calls = researcher.get_tool_calls_log()
+        return (
+            bool(calls)
+            and all(call.get("tool_name") == "search_cultural_events" for call in calls)
+            and researcher.get_llm_usage_summary().get("call_count") == 0
+        )
+
     @staticmethod
     def _place_price_rank(card: Dict[str, str]) -> tuple[int, float]:
         """Rank place cards by visible price hints, keeping unknowns last."""
@@ -4702,7 +4719,10 @@ class MultiAgentAssistant:
     def _resolve_place_filter_follow_up(self, message: str, language: str) -> Dict[str, Any]:
         """Answer simple filters against previous place or restaurant cards."""
         normalized = self._fold_context_text(message)
-        if not re.search(r"\b(?:destes|destas|desses|dessas|these|those|previous|above)\b", normalized):
+        if not re.search(
+            r"\b(?:destes|destas|desses|dessas|deles|delas|these|those|of them|previous|above)\b",
+            normalized,
+        ):
             return {}
         wants_website = bool(re.search(r"\b(?:website|site|pagina|page)\b", normalized))
         wants_cheapest = bool(re.search(r"\b(?:barat\w*|cheap|cheapest|preco|price|econom)\b", normalized))
@@ -4725,6 +4745,14 @@ class MultiAgentAssistant:
             return {}
 
         if wants_nearest:
+            if len(cards) == 1:
+                title = cards[0]["title"]
+                result = (
+                    f"Na última lista só indiquei **{title}**. Diz-me outro local se quiseres comparar as distâncias."
+                    if language == "pt" else
+                    f"I listed only **{title}** in my last answer. Name another place if you want to compare distances."
+                )
+                return {"direct_response": f"{result}\n\n{source_line}".strip()}
             # "Qual fica mais perto do X? Como vou a pé?" needs an actual
             # comparison, not a re-listed subset of the previous cards.
             nearest_resolution = self._resolve_nearest_candidate_follow_up(
@@ -4947,10 +4975,15 @@ class MultiAgentAssistant:
         if not suffix:
             return {}
 
+        location = self._extract_turn_location_anchor(message)
+        if not location:
+            location = self._get_conversation_anchors().get("last_weather_location")
+            location = location or ("Lisboa" if language == "pt" else "Lisbon")
+            place_suffix = f" em {location}" if language == "pt" else f" in {location}"
+        else:
+            place_suffix = ""
         return {
-            "message": f"{message.strip()} em Lisboa{suffix}"
-            if language == "pt"
-            else f"{message.strip()} in Lisbon{suffix}",
+            "message": f"{message.rstrip(' ?!.')}{place_suffix}{'' if explicit_temporal else suffix}",
             "agents": ["weather"],
             "language": language,
             "routing_reasoning": "Compact weather follow-up resolved with the previous forecast date window.",
@@ -5076,6 +5109,92 @@ class MultiAgentAssistant:
             return {}
         return self.supervisor.interpret_follow_up(message, language, self._conversation_digest())
 
+    def _clarify_transport_follow_up(self, message: str, language: str) -> str:
+        """Ask for missing route endpoints before a follow-up can invent them."""
+        folded = self._fold_context_text(message).strip(" ?!.")
+        mode = r"(?:metro|autocarro|comboio|eletrico|bus|train|tram)"
+        anchors = self._get_conversation_anchors()
+        last_agents = set(anchors.get("last_response_agents") or [])
+        if (
+            re.search(r"\b(?:para|ate|to)\s+(?:esses|essas|estes|estas|aqueles|aquelas|these|those|them)\b", folded)
+            and (
+                re.match(rf"^(?:(?:e|and)\s+)?(?:de|by)\s+{mode}\b", folded)
+                or self._has_current_turn_transport_route_request(message)
+            )
+        ):
+            origin = (self._extract_route_pair_from_text(message) or {}).get("origin", "")
+            has_origin = bool(
+                origin and not re.fullmatch(mode, self._fold_context_text(origin))
+                or re.search(r"\b(?:a partir d[eoas]+|partindo d[eoas]+|from)\s+\w", folded)
+            )
+            if has_origin:
+                return (
+                    "Qual desses locais queres visitar primeiro?"
+                    if language == "pt" else "Which of those places would you like to visit first?"
+                )
+            return (
+                "De onde partes? Queres ir a um desses locais ou fazer um percurso por vários?"
+                if language == "pt" else
+                "Where are you starting from? Do you want to reach one of those places or visit several?"
+            )
+        if not last_agents & {"transport", "planner"} and re.fullmatch(
+            rf"(?:(?:e|and)\s+)?(?:(?:de|by)\s+{mode}|a\s+pe|on\s+foot)", folded,
+        ):
+            destination = str(anchors.get("current_selected_destination") or "") if last_agents == {"researcher"} else ""
+            if destination:
+                return (
+                    f"De onde partes para ir a **{destination}**?"
+                    if language == "pt" else f"Where are you starting from to reach **{destination}**?"
+                )
+            return (
+                "Qual é a origem e o destino da viagem?"
+                if language == "pt" else "Where are you starting from, and where are you going?"
+            )
+        return ""
+
+    def _resolve_location_only_follow_up(self, message: str) -> Dict[str, Any]:
+        """Change only the location of an adjacent sourced forecast or local search."""
+        match = re.fullmatch(
+            r"\s*(?:(?:e|and)\s+)?(?:em|no|na|in|at)\s+([^\W\d_][\w'’ -]{1,59})[?! .]*",
+            message, re.IGNORECASE,
+        )
+        if not match:
+            return {}
+        location_text = match.group(1).strip()
+        location = self._extract_turn_location_anchor(f"near {location_text}")
+        if not location or self._fold_context_text(location) != self._fold_context_text(location_text):
+            return {}
+
+        anchors = self._get_conversation_anchors()
+        last_agents = set(anchors.get("last_response_agents") or [])
+        if last_agents == {"weather"}:
+            previous = str(anchors.get("last_weather_request") or "")
+            old_location = str(anchors.get("last_weather_location") or "")
+            agent = "weather"
+        elif last_agents == {"researcher"}:
+            search = anchors.get("last_local_search") or {}
+            previous = str(search.get("request") or "")
+            old_location = str(search.get("location") or "")
+            agent = "researcher"
+        else:
+            return {}
+        if not previous or (agent == "weather" and route_mentions_outside_aml(location)):
+            return {}
+        if old_location:
+            rewritten, count = re.subn(
+                rf"(?<!\w){re.escape(old_location)}(?!\w)", lambda _: location, previous, flags=re.IGNORECASE,
+            )
+            if not count:
+                return {}
+        else:
+            connector = next((token for token in ("in", "at") if re.match(rf"(?i)^(?:and\s+)?{token}\b", message)), "em")
+            rewritten = f"{previous.rstrip(' ?!.')} {connector} {location}?"
+        return {
+            "message": rewritten,
+            "agents": [agent],
+            "routing_reasoning": "Changed only the location of the adjacent sourced request.",
+        }
+
     def _compare_earlier_items(self, message: str, language: str, question: str) -> Dict[str, Any]:
         """Answer "which of these is cheaper / better for kids?" from the earlier answer.
 
@@ -5134,6 +5253,57 @@ class MultiAgentAssistant:
         )
         if not answers_pending_clarification:
             anchors["pending_location_clarification"] = {}
+            if clarification := self._clarify_transport_follow_up(message, language):
+                return {"clarification": clarification}
+            if re.match(
+                r"^(?:(?:e|and)\s+)?(?:no\s+sentido\s+(?:contrario|inverso)|ao\s+contrario|"
+                r"a\s+volta|(?:in\s+the\s+)?opposite\s+direction|the\s+other\s+way|"
+                r"(?:on\s+)?the\s+way\s+back)\b",
+                self._fold_context_text(message),
+            ) and not self._extract_route_pair_from_text(message):
+                if reverse_route := self._resolve_transport_alternative_follow_up(message, language):
+                    return reverse_route
+            if location_follow_up := self._resolve_location_only_follow_up(message):
+                return location_follow_up
+            if _PROXIMITY_CRITERION_RE.search(self._fold_context_text(message)):
+                if place_comparison := self._resolve_place_filter_follow_up(message, language):
+                    return place_comparison
+            researcher = self.agents.get("researcher")
+            history = anchors.get("last_history_subject")
+            if history and anchors.get("last_response_agents") == ["researcher"] and re.fullmatch(
+                r"(?:(?:e|and)\s+)?(?:quando\s+(?:ficou|foi)\s+"
+                r"(?:concluid[oa]|construid[oa]|fundad[oa]|inaugurad[oa])|"
+                r"quando\s+entrou\s+em\s+funcionamento|"
+                r"when\s+was\s+it\s+(?:completed|finished|built|founded|opened)|"
+                r"when\s+did\s+it\s+(?:open|start\s+operating))[?!. ]*",
+                self._fold_context_text(message),
+            ):
+                question = re.sub(r"^(?:e|and)\s+", "", message.strip(), flags=re.IGNORECASE)
+                return {
+                    "message": f"{'Sobre' if language == 'pt' else 'About'} {history}, {question[0].lower()}{question[1:]}",
+                    "agents": ["researcher"],
+                    "routing_reasoning": "Completed the adjacent historical question with its established subject.",
+                }
+            event_context = anchors.get("last_research_context") or {}
+            if researcher and event_context.get("domain") == "events":
+                adjacent_search = "researcher" in (anchors.get("last_response_agents") or [])
+                event_follow_up = getattr(researcher, "_event_follow_up_kind", None)
+                if (
+                    adjacent_search
+                    and callable(event_follow_up)
+                    and not self._turn_has_explicit_weather_intent(message)
+                    and not self._has_current_turn_transport_route_request(message)
+                    and event_follow_up(message)
+                ):
+                    researcher._last_search_context = event_context
+                    return {
+                        "message": message,
+                        "agents": ["researcher"],
+                        "routing_reasoning": "Continued the current VisitLisboa event search.",
+                    }
+                if not adjacent_search:
+                    researcher._last_search_context = None
+                    anchors["last_research_context"] = {}
         interpretation = {} if answers_pending_clarification else self._interpret_turn(message, language)
         if not interpretation and not answers_pending_clarification:
             # Without the interpreter, "how do I get to that museum?" still
@@ -5143,6 +5313,11 @@ class MultiAgentAssistant:
         if turn_kind == "new":
             # A standalone request is routed like a first turn; the follow-up
             # rules below would only bend it towards the previous answer.
+            if (anchors.get("last_research_context") or {}).get("domain") == "events":
+                researcher = self.agents.get("researcher")
+                if researcher:
+                    researcher._last_search_context = None
+                anchors["last_research_context"] = {}
             return {"message": message}
         has_previous_plan = bool(anchors.get("last_plan_text") or anchors.get("last_plan_summary"))
         if turn_kind in {"recall", "clarify"} and interpretation.get("answer"):
@@ -5407,6 +5582,12 @@ class MultiAgentAssistant:
         if current_route_pair and self._has_current_turn_transport_route_request(message):
             if not route_mentions_outside_aml(message):
                 anchors["pending_location_clarification"] = {}
+                if re.search(r"(?i)\b(?:lisboa|lisbon)\s+card\b", message) and not self._turn_has_explicit_weather_intent(message):
+                    return {
+                        "message": message,
+                        "agents": ["transport", "researcher"],
+                        "routing_reasoning": "Current journey and Lisboa Card coverage are answered by separate workers.",
+                    }
                 rewritten_message = self._rewrite_explicit_transport_route_with_temporal_constraint(
                     message,
                     current_route_pair,
@@ -5809,21 +5990,13 @@ class MultiAgentAssistant:
         preferences = ", ".join(anchors.get("user_preferences") or [])
         exclusions = ", ".join(anchors.get("excluded_areas") or [])
         destinations = ", ".join(str(item) for item in (anchors.get("last_itinerary_destinations") or [])[:8])
-        folded_area_context = self._fold_context_text(
-            " ".join(
-                [
-                    destinations,
-                    str(anchors.get("last_plan_summary") or ""),
-                    str(anchors.get("last_plan_text") or ""),
-                ]
-            )
-        )
         previous_zone = str(anchors.get("last_plan_area_zone") or "").strip()
-        if not previous_zone and "belem" in folded_area_context:
-            previous_zone = "belem"
         previous_area = self._planner_zone_label(previous_zone, language=language) if previous_zone else ""
         rain_or_indoor_revision = bool(
             re.search(r"\b(?:rain|chuva|chover|interiores?|indoor|covered|cobert[oa]s?)\b", normalized)
+        )
+        conditional_rain_revision = bool(
+            re.search(r"\b(?:se\s+chover|if\s+it\s+rains?)\b", message, re.IGNORECASE)
         )
         preserve_previous_meal = bool(
             re.search(
@@ -5866,7 +6039,14 @@ class MultiAgentAssistant:
                 if preserve_previous_meal
                 else ""
             )
-            if rain_or_indoor_revision:
+            if conditional_rain_revision:
+                revision_goal = (
+                    "Objetivo: verificar a previsão do dia pedido. Se não estiver prevista chuva, "
+                    "mantém as paragens e os horários desse dia e dá a visita coberta como alternativa "
+                    "condicional na mesma zona, se confirmada. Se a previsão indicar chuva, aplica a adaptação "
+                    "só ao dia indicado. Indica expressamente que os restantes dias se mantêm."
+                )
+            elif rain_or_indoor_revision:
                 revision_goal = (
                     "Objetivo: adaptar o roteiro anterior para chuva, substituindo paragens exteriores "
                     "por opções mais interiores ou cobertas, como museus, monumentos visitáveis por dentro, "
@@ -5930,7 +6110,14 @@ class MultiAgentAssistant:
                 if preserve_previous_meal
                 else ""
             )
-            if rain_or_indoor_revision:
+            if conditional_rain_revision:
+                revision_goal = (
+                    "Goal: check the forecast for the requested day. If rain is not forecast, "
+                    "keep that day's stops and times and present a confirmed covered visit in the same "
+                    "area as a conditional alternative. If rain is forecast, apply the change only "
+                    "to the requested day. State explicitly that the other days stay as planned."
+                )
+            elif rain_or_indoor_revision:
                 revision_goal = (
                     "Goal: adapt the previous itinerary for rain by replacing outdoor stops with more indoor "
                     "or covered options, such as museums, indoor monuments, cultural centres, and covered cafés "
@@ -6017,6 +6204,46 @@ class MultiAgentAssistant:
             str(anchors.get("last_plan_text") or "")
         )
         planner_prior_evidence = self._format_prior_plan_evidence(prior_plan_cards, language)
+        strict_replacement = self._fold_context_text(message)
+        replace_only = bool(
+            re.search(r"\b(?:troca|substitui|replace|swap)\b", strict_replacement)
+            and re.search(r"\b(?:so|apenas|only|just)\b", strict_replacement)
+        )
+        changes_boundaries = bool(re.search(
+            r"\b(?:hoje|amanha|today|tomorrow|weekend|fim de semana|"
+            r"segunda|terca|quarta|quinta|sexta|sabado|domingo|monday|tuesday|wednesday|"
+            r"thursday|friday|saturday|sunday)\b|"
+            r"\b(?:partir|parto|saio|sair|comeca|comecar|termina|terminar|voltar|regressar|"
+            r"start|depart|leave|finish|end|return)\s+(?:de|do|da|desde|em|no|na|para|from|at|in|to)\b|"
+            r"\b(?:de|by)\s+(?:metro|autocarro|comboio|eletrico|bus|train|tram)\b|"
+            r"\b(?:passa|muda|altera|move|change|reschedule)\b.{0,100}\b(?:para|to|on|at|as)\b",
+            strict_replacement,
+        ) or re.search(r"\b\d{1,4}(?:[/:\-]\d{1,2}|h\d{0,2})\b|\b(?:dia|on the)\s+\d{1,2}\b", message, re.IGNORECASE))
+        preserve_boundaries = replace_only and not changes_boundaries
+        preserve_times = preserve_boundaries or bool(re.search(
+            r"\b(?:mant[eé]m|manter|preserva|preservar|keep|preserve|same)\b.{0,70}"
+            r"\b(?:hor[aá]rios?|horas|timing|times|schedule)\b",
+            normalized,
+        ))
+        timed_stop = r"^[ \t]*[-*]\s+\*\*(?:[^\w\d\n]+)?(?P<time>\d{2}:\d{2})\s*[·|:-]\s*(?P<place>[^*\n]+)\*\*"
+        previous_times: Dict[int, Dict[str, str]] = {}
+        if preserve_times:
+            day = 1
+            for match in re.finditer(
+                r"(?m)^[ \t]*####[^\n]*\b(?:Dia|Day)\s+(?P<day>\d+)\b[^\n]*$"
+                + "|" + timed_stop,
+                str(anchors.get("last_plan_text") or ""),
+            ):
+                if match.group("day"):
+                    day = int(match.group("day"))
+                else:
+                    previous_times.setdefault(day, {})[match.group("place").strip()] = match.group("time")
+            if previous_times:
+                continuity_context = (
+                    "PRESERVED_STOP_TIMES_JSON: " + json.dumps(previous_times, ensure_ascii=False)
+                    + "\nKeep these times by plan day for the retained stops. State any feasibility conflict explicitly.\n"
+                    + continuity_context
+                )
         # Continuity guidance goes through conversation_context; the message is
         # the user's own words, or the interpreter's complete rewrite of them.
         resolution: Dict[str, Any] = {
@@ -6024,7 +6251,55 @@ class MultiAgentAssistant:
             "routing_reasoning": "Planning follow-up asks to revise the previous itinerary while preserving grounded stops.",
             "conversation_context": continuity_context.strip(),
         }
-        if request:
+        if preserve_boundaries:
+            resolution["preserve_plan_boundaries"] = True
+        if conditional_rain_revision:
+            boundaries = anchors.get("last_plan_boundaries") or {}
+            day_names = {"primeiro": 1, "first": 1, "segundo": 2, "second": 2, "terceiro": 3, "third": 3}
+            selected = re.match(
+                r"^(?:(?:no|on)\s+(?:the\s+)?)?(?:dia\s+(\d+)|day\s+(\d+)|(primeiro|segundo|terceiro)\s+dia|"
+                r"(first|second|third)\s+day)\b",
+                strict_replacement,
+            )
+            if selected and boundaries.get("day") and boundaries.get("days", 1) > 1:
+                token = next(value for value in selected.groups() if value is not None)
+                day_number = int(token) if token.isdigit() else day_names[token]
+                if 1 <= day_number <= boundaries["days"]:
+                    target_date = date.fromisoformat(boundaries["day"]) + timedelta(days=day_number - 1)
+                    resolution["conditional_plan_day"] = {"number": day_number, "date": target_date.isoformat()}
+                    prior_day = re.search(
+                        rf"(?ms)^####[^\n]*\b(?:Dia|Day)\s+{day_number}\b[^\n]*\n(.*?)(?=^####\s|^###\s|^---\s*$|\Z)",
+                        str(anchors.get("last_plan_text") or ""),
+                    )
+                    stops = [
+                        stop.group("place").strip()
+                        for stop in re.finditer(timed_stop, prior_day.group(1), re.MULTILINE)
+                    ] if prior_day else []
+                    areas = anchors.get("last_plan_areas") or []
+                    area = areas[day_number - 1] if len(areas) == boundaries["days"] else ""
+                    if stops:
+                        names = ", ".join(stops)
+                        location = (f" em {area}" if language == "pt" else f" in {area}") if area else ""
+                        resolution["message"] = (
+                            f"Revê apenas o roteiro de {target_date}{location}. Prioriza uma visita coberta se chover. "
+                            f"As paragens deste dia no roteiro anterior são: {names}."
+                            if language == "pt" else
+                            f"Revise only the itinerary for {target_date}{location}. Prioritise a covered visit if it rains. "
+                            f"The previous stops for this day are: {names}."
+                        )
+                        resolution["conversation_context"] = (
+                            "This is a one-day amendment. Include only stops for the requested date. "
+                            "Keep the previous stops on that date unless the user replaces them or they no longer fit. Label an outdoor stop "
+                            "as conditional if its visit depends on the rain. The rest of the itinerary stays as planned.\n"
+                            f"Apply the user's exact amendment to that day: {message}\n"
+                            + re.sub(r"(?m)^PRESERVED_STOP_TIMES_JSON:[^\n]*\n", "", continuity_context)
+                        )
+                        if day_number in previous_times:
+                            resolution["conversation_context"] = (
+                                f"PRESERVED_STOP_TIMES_JSON: {json.dumps({1: previous_times[day_number]}, ensure_ascii=False)}\n"
+                                + resolution["conversation_context"]
+                            )
+        if request and "message" not in resolution:
             resolution["message"] = request
         if planner_prior_evidence:
             resolution["planner_prior_evidence"] = planner_prior_evidence
@@ -6054,12 +6329,40 @@ class MultiAgentAssistant:
             anchors["last_location_anchor"] = turn_location_anchor
             if "weather" in effective_agent_set:
                 anchors["last_weather_location"] = turn_location_anchor
+        if effective_agent_set == {"weather"}:
+            anchors["last_weather_request"] = message
+            anchors["last_weather_location"] = turn_location_anchor
 
         if "researcher" in effective_agent_set:
             researcher = self.agents.get("researcher")
+            calls = researcher.get_tool_calls_log() if researcher and hasattr(researcher, "get_tool_calls_log") else []
+            history_subject = getattr(researcher, "_extract_history_culture_subject", None)
+            anchors["last_history_subject"] = (
+                history_subject(message)
+                if callable(history_subject) and any(
+                    isinstance(call, dict) and call.get("tool_name") == "search_history_culture" for call in calls
+                )
+                else ""
+            )
+            service_locations = {
+                str((call.get("args") or {}).get("near_location_name") or "").strip()
+                for call in calls
+                if isinstance(call, dict) and call.get("tool_name") == "find_nearby_services"
+            }
+            anchors["last_local_search"] = (
+                {"request": message, "location": next(iter(service_locations)) or turn_location_anchor}
+                if len(service_locations) == 1 else {}
+            )
+            if not service_locations and turn_location_anchor and any(
+                isinstance(call, dict)
+                and call.get("tool_name") == "search_places_attractions"
+                and not (call.get("args") or {}).get("specific_lookup")
+                for call in calls
+            ):
+                anchors["last_local_search"] = {"request": message, "location": turn_location_anchor}
             search_context = getattr(researcher, "_last_search_context", None) if researcher else None
             if not search_context and researcher and hasattr(researcher, "get_tool_calls_log"):
-                for call in reversed(researcher.get_tool_calls_log()):
+                for call in reversed(calls):
                     if not isinstance(call, dict):
                         continue
                     tool_name = str(call.get("tool_name") or "").strip()
@@ -6092,6 +6395,8 @@ class MultiAgentAssistant:
                     "next_offset": search_context.get("next_offset"),
                     "language": search_context.get("language"),
                     "source_query": str(search_context.get("source_query") or "")[:300],
+                    "shown_event_urls": list(search_context.get("shown_event_urls") or []),
+                    "event_location": search_context.get("event_location"),
                 }
             place_cards, _place_source_line = self._extract_place_cards_from_answer(final_output)
             event_cards, _event_source_line = self._extract_event_cards_from_answer(final_output)
@@ -6123,6 +6428,7 @@ class MultiAgentAssistant:
                 # Remember the requested mode so an opposite-direction follow-up
                 # ("E no sentido contrário?") can keep it instead of widening.
                 route_pair["mode"] = self._canonical_route_mode(message)
+                route_pair["time"] = self._extract_transport_temporal_phrase(message)
                 anchors["last_transport_route"] = route_pair
             self._store_pending_location_clarification(message, final_output, effective_agent_set)
         else:
@@ -6156,7 +6462,7 @@ class MultiAgentAssistant:
         if anchors.get("excluded_areas"):
             summary_parts.append("Excluded areas: " + ", ".join(str(item) for item in anchors.get("excluded_areas") or []))
         anchors["last_plan_summary"] = ("; ".join(summary_parts) or "Previous itinerary available")[:700]
-        anchors["last_plan_text"] = (final_output or "")[:4000]
+        anchors["last_plan_text"] = (final_output or "")[:12_000]
 
     def _run_lightweight_weather_fact_check(
         self,
@@ -6767,11 +7073,27 @@ class MultiAgentAssistant:
             ]
         )
 
+        # A route and card coverage are separate worker answers. Reapplying
+        # single-domain route repairs can discard the card section and source.
+        structured_card_route = (
+            set(effective_agents) == {"transport", "researcher"}
+            and re.search(r"(?i)\b(?:lisboa|lisbon)\s+card\b", message)
+            and self._transport_output_looks_structured_public_answer(str(agent_outputs.get("transport") or ""))
+            and re.search(r"\*(?:Guia Lisboa Card|Lisboa Card Guide)\*", str(agent_outputs.get("researcher") or ""))
+        )
+        if structured_card_route:
+            response = self._render_structured_hybrid_response(agent_outputs, language)
+            response = enforce_language_labels(response, language)
+            response = canonicalize_transport_terms(response, language=language)
+            response = final_visual_pass(response)
+
         # A plan composed from the planning brief is rendered from the curated
         # evidence and the resolved legs by deterministic code; the Markdown
         # repairs below were written for free-form LLM answers and would only
         # rewrite it, so the rendered plan is published as it is.
-        if "planner" in effective_agents and getattr(self.agents.get("planner"), "last_synthesis_path", "") == "brief":
+        if structured_card_route or (
+            "planner" in effective_agents and getattr(self.agents.get("planner"), "last_synthesis_path", "") == "brief"
+        ):
             return self._publish_final_response(
                 self._with_bilingual_note(str(response or "").strip()),
                 message=message,
@@ -7009,6 +7331,7 @@ class MultiAgentAssistant:
             not planner_involved
             and single_domain_agents == ["researcher"]
             and infer_researcher_source_kind(user_query=message, text=final_output) == "events"
+            and not self._researcher_used_only_event_search()
             and not self._is_researcher_no_more_pagination_response(final_output)
             and not (
                 callable(getattr(getattr(self, "agents", {}).get("researcher"), "_is_event_category_query", None))
@@ -8657,6 +8980,17 @@ class MultiAgentAssistant:
             )
         return f"{note}\n\n{final_output}"
 
+    @staticmethod
+    def _preserve_guide_source(answer: str, worker_answer: str) -> str:
+        """Publish the actual guide footer, if present, after guide-only retrieval."""
+        footer = re.compile(r"(?mi)^\s*(?:📌\s*)?\*\*(?:Fontes?|Sources?):\*\*[^\n]*$")
+        source = next(
+            (line.strip() for line in footer.findall(worker_answer)
+             if re.search(r"\b(?:Guia Lisboa Card|Lisboa Card Guide)\b", line, re.IGNORECASE)),
+            "",
+        )
+        return f"{footer.sub('', answer).rstrip()}\n\n{source}".strip()
+
     def _publish_final_response(
         self,
         final_output: str,
@@ -8677,6 +9011,32 @@ class MultiAgentAssistant:
         start_time: float,
     ) -> str:
         """Record the final answer in the conversation and print the run analytics."""
+        if effective_agents == ["researcher"]:
+            researcher = self.agents.get("researcher")
+            tool_calls = getattr(researcher, "get_tool_calls_log", lambda: [])()
+            if tool_calls and all(
+                isinstance(call, dict)
+                and call.get("tool_name") == "search_lisbon_knowledge"
+                and (call.get("args") or {}).get("collections") == "guide"
+                for call in tool_calls
+            ):
+                final_output = self._preserve_guide_source(final_output, str(agent_outputs.get("researcher") or ""))
+        if (
+            effective_agents == ["transport"]
+            and not has_source_line(final_output)
+            and re.search(
+                r"metro est[aá] fora do hor[aá]rio regular|metro is outside regular operating hours",
+                final_output,
+                re.IGNORECASE,
+            )
+        ):
+            schedule_footer = next(
+                (line.strip() for line in str(agent_outputs.get("transport") or "").splitlines()
+                 if has_source_line(line) and "metrolisboa.pt/" in line),
+                "",
+            )
+            if schedule_footer:
+                final_output = f"{final_output.rstrip()}\n\n{schedule_footer}"
         # A weather answer that states IPMA data (a forecast-horizon limit
         # included) always ends with its source, whatever pass removed it.
         # A repaired footer without a link ("Fonte: IPMA (previsão de curto
@@ -8709,7 +9069,26 @@ class MultiAgentAssistant:
             final_output = _with_outside_scope_note(
                 final_output, self._turn_outside_scope_labels, language
             )
-        self._update_conversation_anchors(message, final_output, effective_agents)
+        anchor_output = final_output
+        if "planner" in effective_agents and (amendment := agent_outputs.get("_conditional_plan_day")):
+            previous = str(self._get_conversation_anchors().get("last_plan_text") or "")
+            anchor_output = self._merge_revised_plan_day(previous, final_output, amendment["number"])
+            if anchor_output != previous:
+                date_label = date.fromisoformat(amendment["date"]).strftime(
+                    "%d/%m/%Y" if language == "pt" else "%d %B %Y"
+                )
+                scope_note = (
+                    f"**Dia {amendment['number']} ({date_label}).** Os restantes dias mantêm-se."
+                    if language == "pt" else
+                    f"**Day {amendment['number']} ({date_label}).** The other days stay as planned."
+                )
+                final_output = re.sub(
+                    r"(?m)^(✅\s+\*\*(?:Resposta direta|Direct answer):\*\*[^\n]*)\n\n",
+                    lambda match: f"{match.group(1)}\n\n{scope_note}\n\n",
+                    final_output,
+                    count=1,
+                )
+        self._update_conversation_anchors(message, anchor_output, effective_agents)
 
         self._append_assistant_message(final_output)
 
@@ -10306,6 +10685,7 @@ class MultiAgentAssistant:
                 r"\b(?:nao consegui confirmar uma alternativa completa|"
                 r"nao ficou confirmada uma rota completa|"
                 r"nao ficou confirmada uma ligacao|"
+                r"metro esta fora do horario regular|metro is outside regular operating hours|"
                 r"i could not confirm a complete alternative|"
                 r"no complete .* route was confirmed|"
                 r"will not invent|nao vou inventar)\b",
@@ -10868,6 +11248,7 @@ class MultiAgentAssistant:
                 simple_weather_fact_check=None,
             )
 
+        original_turn = message
         contextual_resolution = self._resolve_contextual_follow_up(message, effective_language)
         contextual_language = str(contextual_resolution.get("language") or "").strip()
         if contextual_language in {"pt", "en"} and contextual_language != effective_language:
@@ -10900,8 +11281,16 @@ class MultiAgentAssistant:
                 simple_weather_fact_check=None,
             )
         if contextual_resolution.get("clarification"):
+            clarification = contextual_resolution["clarification"]
+            if self.supervisor._is_unsupported_action_request(message):
+                limitation = (
+                    "Não consigo fazer reservas nem compras diretamente."
+                    if effective_language == "pt"
+                    else "I can't make bookings or purchases directly."
+                )
+                clarification = f"{limitation} {clarification}"
             clarification_response = self._finalize_chat_response(
-                response=contextual_resolution["clarification"],
+                response=clarification,
                 message=message,
                 language=effective_language,
                 agents_to_call=[],
@@ -10971,7 +11360,7 @@ class MultiAgentAssistant:
         plan_brief_future = None
         brief_executor = None
         if "planner" in set(forced_agents_from_context or []) or self.supervisor._is_planning_query(message):
-            brief_context = self._build_planning_follow_up_context(message) or contextual_conversation_context
+            brief_context = contextual_conversation_context or self._build_planning_follow_up_context(message)
             earlier_timing = str(self._get_conversation_anchors().get("last_plan_timing") or "")
             if earlier_timing and brief_context:
                 # First, so the prompt's length cap never cuts the day and window.
@@ -11058,13 +11447,11 @@ class MultiAgentAssistant:
                 else "Graph safety net kept municipal-service metro-proximity lookup in researcher."
             )
             routing["reasoning"] = reasoning
-        planning_follow_up_context = self._build_planning_follow_up_context(message)
-        if not planning_follow_up_context and contextual_conversation_context:
-            # Plan revision continuity (kept out of the user message so the
-            # planner's request heuristics stay clean) reaches workers and the
-            # planner through the existing conversation-context channel.
-            planning_follow_up_context = contextual_conversation_context
+        # Send revision continuity separately so it does not become part of
+        # the user's planning request or pollute place and preference extraction.
+        planning_follow_up_context = contextual_conversation_context or self._build_planning_follow_up_context(message)
 
+        conditional_plan_day = contextual_resolution.get("conditional_plan_day")
         plan_brief = None
         if "planner" in set(agents_to_call or []):
             if plan_brief_future is not None:
@@ -11074,6 +11461,20 @@ class MultiAgentAssistant:
                     logger.warning("Planning brief unavailable: %s", exc)
             else:
                 plan_brief = self.supervisor.build_plan_brief(message, effective_language, planning_follow_up_context)
+            previous_boundaries = self._get_conversation_anchors().get("last_plan_boundaries")
+            if plan_brief is not None and contextual_resolution.get("preserve_plan_boundaries") and previous_boundaries:
+                plan_brief = replace(plan_brief, **previous_boundaries)
+            if plan_brief is not None and conditional_plan_day and previous_boundaries:
+                target_date = conditional_plan_day["date"]
+                plan_brief = replace(
+                    plan_brief, day=target_date, days=1,
+                    start_time=previous_boundaries["start_time"], end_time=previous_boundaries["end_time"],
+                    transport_mode=previous_boundaries["transport_mode"],
+                )
+                worker_messages_from_context["weather"] = (
+                    f"Qual é a previsão de chuva para Lisboa em {target_date}?"
+                    if effective_language == "pt" else f"What's the rain forecast for Lisbon on {target_date}?"
+                )
         if brief_executor is not None:
             brief_executor.shutdown(wait=False)
         if verbose and plan_brief is not None:
@@ -11175,17 +11576,48 @@ class MultiAgentAssistant:
         worker_contexts: Dict[str, str] = {}
         if plan_brief is not None:
             agent_outputs["_plan_brief"] = plan_brief.to_context_line()
+            if conditional_plan_day:
+                agent_outputs["_conditional_plan_day"] = conditional_plan_day
             # A later revision ("troca a segunda visita") keeps this plan's day
             # and part of the day; "manhã" asked in the afternoon means tomorrow,
             # and the revision turn alone no longer says so.
+            from agent.agents.planner_agent import _extract_requested_plan_origin
             from agent.planning.brief import plan_date
             from tools.utils import lisbon_now
 
-            self._get_conversation_anchors()["last_plan_timing"] = (
-                f"Earlier plan day: {plan_date(plan_brief, lisbon_now().date()).isoformat()}; "
-                f"time window: {plan_brief.time_window or 'not stated'}; "
-                f"start time: {plan_brief.start_time or 'not stated'}."
-            )
+            plan_anchors = self._get_conversation_anchors()
+            # A targeted amendment keeps the original day numbering.
+            if not conditional_plan_day:
+                first_day = plan_date(plan_brief, lisbon_now().date())
+                plan_day = first_day.isoformat() if plan_brief.day or plan_brief.days == 1 else ""
+                plan_anchors["last_plan_boundaries"] = {
+                    "origin": (
+                        plan_brief.origin if contextual_resolution.get("preserve_plan_boundaries")
+                        else _extract_requested_plan_origin(original_turn)
+                    ),
+                    "end_point": plan_brief.end_point,
+                    "return_to_origin": plan_brief.return_to_origin,
+                    "day": plan_day,
+                    "days": plan_brief.days,
+                    "time_window": plan_brief.time_window,
+                    "start_time": plan_brief.start_time,
+                    "end_time": plan_brief.end_time,
+                    "transport_mode": plan_brief.transport_mode,
+                }
+                plan_anchors["last_plan_areas"] = list(plan_brief.areas)
+                plan_anchors["last_plan_timing"] = (
+                    f"Earlier plan day: {plan_day or 'not stated'}; "
+                    f"time window: {plan_brief.time_window or 'not stated'}; "
+                    f"start time: {plan_brief.start_time or 'not stated'}; "
+                    f"end time: {plan_brief.end_time or 'not stated'}."
+                )
+                if plan_day and plan_brief.days > 1 and "weather" in agents_to_call and "weather" not in worker_messages_from_context:
+                    last_day = first_day + timedelta(days=plan_brief.days - 1)
+                    worker_messages_from_context["weather"] = (
+                        f"Qual é a previsão para Lisboa de {plan_day} a {last_day.isoformat()}?"
+                        if effective_language == "pt"
+                        else f"What is the Lisbon weather forecast from {plan_day} to {last_day.isoformat()}?"
+                    )
             transport_request = plan_brief_transport_request(plan_brief, effective_language)
             if transport_request and "transport" not in worker_messages_from_context:
                 worker_messages_from_context["transport"] = transport_request
@@ -11198,8 +11630,21 @@ class MultiAgentAssistant:
         # Identify worker agents (exclude planner which runs last)
         workers = [a for a in agents_to_call if a != "planner" and a in self.agents]
 
+        if set(workers) == {"transport", "researcher"} and re.search(
+            r"(?i)\b(?:lisboa|lisbon)\s+card\b", message
+        ):
+            card_clauses = list(re.finditer(
+                r"(?i)(?:\s+(?:e|and)\s+|[?!.]\s*)"
+                r"(?=[^?!.]*\b(?:lisboa|lisbon)\s+card\b)",
+                message,
+            ))
+            if card_clauses:
+                card_clause = card_clauses[-1]
+                worker_messages_from_context["transport"] = message[:card_clause.start()].strip()
+                worker_messages_from_context["researcher"] = message[card_clause.end():].strip()
+
         if workers:
-            run_workers_in_parallel = self._should_execute_agent_batch_in_parallel(workers)
+            run_workers_in_parallel = not conditional_plan_day and self._should_execute_agent_batch_in_parallel(workers)
 
             if verbose:
                 execution_mode = "PARALLEL" if run_workers_in_parallel else "SEQUENTIAL"
@@ -11335,6 +11780,10 @@ class MultiAgentAssistant:
                             print(f"   [TIMEOUT] Workers did not finish in {_WORKER_BATCH_TIMEOUT_S}s: {timed_out}")
             else:
                 for agent_name in workers:
+                    if conditional_plan_day and agent_name != "weather" and self._forecast_has_zero_precipitation(
+                        str(agent_outputs.get("weather") or "")
+                    ):
+                        break
                     if verbose:
                         print(f"\n   [AGENT: {agent_name.upper()}] Starting...")
                     if on_status_change:
@@ -11392,6 +11841,30 @@ class MultiAgentAssistant:
                         logger.warning("Worker '%s' failed: %s", agent_name, e, exc_info=True)
                         if verbose:
                             print(f"   [AGENT: {agent_name.upper()}] Failed ({error_type}): {str(e)}")
+
+        if conditional_plan_day and self._forecast_has_zero_precipitation(str(agent_outputs.get("weather") or "")):
+            weather_output = str(agent_outputs["weather"])
+            source = next((line.strip() for line in weather_output.splitlines() if has_source_line(line)), "")
+            day_number = conditional_plan_day["number"]
+            day_label = date.fromisoformat(conditional_plan_day["date"]).strftime(
+                "%d/%m/%Y" if effective_language == "pt" else "%d %B %Y"
+            )
+            response = (
+                f"### ☀️ **Dia {day_number} · {day_label}**\n\n"
+                "✅ **Resposta direta:** a probabilidade diária de precipitação indicada pelo IPMA é de 0%. "
+                "Mantenho as visitas e os horários do roteiro. A previsão é diária."
+                if effective_language == "pt"
+                else f"### ☀️ **Day {day_number} · {day_label}**\n\n"
+                "✅ **Direct answer:** IPMA gives a 0% daily probability of precipitation. "
+                "The itinerary and times stay as planned. The forecast covers the whole day."
+            )
+            return self._finalize_chat_response(
+                response=f"{response}\n\n{source}".rstrip(), message=original_turn, language=effective_language,
+                agents_to_call=["weather"], routing_reasoning="The selected plan day's rain condition is not met.",
+                agent_outputs=agent_outputs, direct_response_used=False, start_time=start_time, workers=["weather"],
+                run_workers_in_parallel=run_workers_in_parallel, qa_result=None, retry_agents_used=[],
+                final_repair_ran=False, simple_weather_fact_check=None,
+            )
 
         if (
             plan_brief is None
@@ -11468,11 +11941,12 @@ class MultiAgentAssistant:
                 str(agent_outputs.get("researcher") or "")
             )
         )
-        skip_qa_for_no_more_pagination = (
+        preserve_catalogue_answer = (
             workers == ["researcher"]
             and "planner" not in agents_to_call
-            and self._is_researcher_no_more_pagination_response(
-                str(agent_outputs.get("researcher") or "")
+            and (
+                self._researcher_used_only_event_search()
+                or self._is_researcher_no_more_pagination_response(str(agent_outputs.get("researcher") or ""))
             )
         )
 
@@ -11613,14 +12087,17 @@ class MultiAgentAssistant:
                 },
             }
 
-        if skip_qa_for_no_more_pagination:
+        if preserve_catalogue_answer:
             if verbose:
-                print("\n   [QA] Skipped for an exhausted result list")
+                if self._is_researcher_no_more_pagination_response(str(agent_outputs.get("researcher") or "")):
+                    print("\n   [QA] Skipped for an exhausted result list")
+                else:
+                    print("\n   [QA] Preserving the deterministic catalogue answer and its filters")
             qa_result = {
                 "complete": True,
                 "missing_data": [],
                 "required_agents": [],
-                "reasoning": "Source-backed end of the result list preserved; a retry cannot add results the source does not have.",
+                "reasoning": "Preserved the source-backed search and its filters.",
                 "disclaimers": [],
                 "critical_issues": [],
                 "repairable_agents": [],
@@ -11642,7 +12119,7 @@ class MultiAgentAssistant:
             and not skip_qa_for_visit_confirmation_checklist
             and not skip_qa_for_structured_transport
             and not skip_qa_for_structured_route_nearby
-            and not skip_qa_for_no_more_pagination
+            and not preserve_catalogue_answer
         ):
             if verbose:
                 print("\n   [QA] Validating completeness...")
@@ -12544,6 +13021,42 @@ class MultiAgentAssistant:
             return fallback_response
 
     @staticmethod
+    def _merge_revised_plan_day(previous: str, revised: str, day_number: int) -> str:
+        """Store the updated stops while retaining the other days of the plan."""
+        section = r"^###\s+📍\s+\*\*(?:Roteiro sugerido|Suggested route)\*\*\s*\n(.*?)(?=^---\s*$|^###\s|\Z)"
+        prior_section = re.search(section, previous, re.MULTILINE | re.DOTALL)
+        new_section = re.search(section, revised, re.MULTILINE | re.DOTALL)
+        if not prior_section or not new_section:
+            return previous or revised
+        amended_stops = new_section.group(1).strip()
+        headings = re.findall(r"(?m)^####[^\n]*\b(?:Dia|Day)\s+\d+\b[^\n]*$", amended_stops)
+        if len(headings) > 1:
+            return previous
+        if headings:
+            amended_stops = amended_stops.replace(headings[0], "", 1).strip()
+        day_heading = rf"^(####[^\n]*\b(?:Dia|Day)\s+{day_number}\b[^\n]*\n).*?(?=^####\s|\Z)"
+        days = re.sub(
+            day_heading,
+            lambda match: f"{match.group(1)}\n{amended_stops}\n\n",
+            prior_section.group(1),
+            count=1,
+            flags=re.MULTILINE | re.DOTALL,
+        )
+        if days == prior_section.group(1):
+            return previous
+        heading = prior_section.group(0).strip().splitlines()[0]
+        return f"{heading}\n\n{days.strip()}"
+
+    @staticmethod
+    def _forecast_has_zero_precipitation(response: str) -> bool:
+        """Check the sourced rain field of the forecast for the selected date."""
+        rain = re.search(
+            r"(?mi)^[^\n]*?\b(?:Chuva|Precipita[cç][aã]o|Rain|Precipitation)\s*:[^\n]*?(\d+(?:[.,]\d+)?)\s*%",
+            response,
+        )
+        return bool(rain and not float(rain.group(1).replace(",", ".")) and has_source_line(response))
+
+    @staticmethod
     def _is_unsupported_transport_scope_response(response: str) -> bool:
         """Return whether the answer is an unsupported transport-scope limitation."""
         if not response:
@@ -12726,6 +13239,9 @@ class MultiAgentAssistant:
             stripped = line.strip()
             if source_line_re.match(stripped):
                 links.extend(re.findall(r"\[[^\]]+\]\([^)]+\)", stripped))
+                guide = re.search(r"\*(?:Guia Lisboa Card|Lisboa Card Guide)\*", stripped)
+                if guide:
+                    links.append(guide.group(0))
                 timestamps.extend(timestamp_re.findall(stripped))
                 continue
             body_lines.append(line)
@@ -12745,6 +13261,11 @@ class MultiAgentAssistant:
     def _strip_cross_domain_hybrid_lines(agent_name: str, body: str, available_agents: Set[str]) -> str:
         """Remove lines where one worker repeats another worker's domain in hybrid output."""
         if not body:
+            return body
+
+        # Card coverage is research evidence about transport benefits. Its
+        # operator names must survive alongside the operational route answer.
+        if agent_name == "researcher" and re.search(r"(?i)\b(?:lisboa|lisbon)\s+card\b", body):
             return body
 
         weather_has_transport_leak = agent_name == "weather" and "transport" in available_agents

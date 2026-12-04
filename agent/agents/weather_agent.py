@@ -392,6 +392,7 @@ class WeatherAgent(BaseAgent):
             or "current weather summary" in query
             or "current temperature" in query
             or "agora" in query
+            or "neste momento" in query
             or re.search(r"\b(weather|tempo)\b.*\b(today|hoje|now|agora)\b", query)
             or re.search(r"\b(today|hoje)\b.*\b(weather|tempo)\b", query)
         )
@@ -407,6 +408,24 @@ class WeatherAgent(BaseAgent):
         """
         normalized = cls._normalize_weather_query(user_message)
         today = datetime.now().date()
+
+        date_span = re.search(
+            r"\b(\d{4}-\d{2}-\d{2})\s+(?:a|at[eé]|to|through)\s+(\d{4}-\d{2}-\d{2})\b",
+            user_message,
+            re.IGNORECASE,
+        )
+        if date_span:
+            try:
+                first, last = (datetime.strptime(value, "%Y-%m-%d").date() for value in date_span.groups())
+            except ValueError:
+                return None
+            start_offset = (first - today).days
+            if first <= last and 0 <= start_offset <= FORECAST_MAX_OFFSET:
+                return {
+                    "day_offset": start_offset,
+                    "days": min((last - first).days + 1, FORECAST_HORIZON_DAYS - start_offset),
+                    "label": "range",
+                }
 
         explicit_date = cls._extract_explicit_forecast_date(user_message)
         if explicit_date is not None:
@@ -736,11 +755,11 @@ class WeatherAgent(BaseAgent):
     def _prepend_regional_reference_note(response: str, location: str, language: str) -> str:
         """Say that a Lisbon forecast stands in for another AML municipality."""
         note = (
-            f"ℹ️ **Nota:** o IPMA não publica previsão diária para {location}; uso a previsão e os avisos "
-            "de Lisboa como referência regional (na costa e na serra o vento e as nuvens podem diferir)."
+            f"ℹ️ **Nota:** a previsão e os avisos apresentados são de Lisboa. "
+            f"Para dados específicos de {location}, consulta diretamente o IPMA."
             if language == "pt"
-            else f"ℹ️ **Note:** IPMA publishes no daily forecast for {location}; this is Lisbon's forecast and "
-            "warnings, used as the regional reference (coast and hills can be windier or cloudier)."
+            else f"ℹ️ **Note:** the forecast and warnings shown are for Lisbon. "
+            f"For data specific to {location}, check IPMA directly."
         )
         # A limitation, so it goes after the answer and before the source
         # footer; at the top it was taken for the direct answer.
@@ -1035,8 +1054,11 @@ class WeatherAgent(BaseAgent):
         """Append the daily-granularity caveat when the query targets a specific hour."""
         if not response or not self._is_specific_hour_query(user_message):
             return response
-        marker = "granularidade" if language == "pt" else "granularity note"
-        if marker in response.lower():
+        markers = (
+            ("granularidade", "a previsão do ipma é diária")
+            if language == "pt" else ("granularity note", "ipma's forecast is daily")
+        )
+        if any(marker in response.lower() for marker in markers):
             return response
         caveat = self._build_hourly_granularity_caveat(language)
         return f"{response.rstrip()}\n\n{caveat}"
@@ -1460,6 +1482,20 @@ class WeatherAgent(BaseAgent):
                 "⚠️ **Resposta direta:** não foi possível obter a previsão do IPMA para responder à tua pergunta."
                 if is_pt else
                 "⚠️ **Direct answer:** I could not obtain the IPMA forecast needed to answer your question."
+            )
+        if not asks_warnings and forecast_window and cls._is_specific_hour_query(user_message):
+            return (
+                "✅ **Resposta direta:** a previsão do IPMA é diária, por isso não consigo confirmar o tempo para as horas pedidas."
+                if is_pt else
+                "✅ **Direct answer:** IPMA's forecast is daily, so I can't confirm the weather for the requested hours."
+            )
+        if re.search(r"\b(?:temperatura|temperature)\b", normalized) and re.search(
+            r"\b(?:agora|neste momento|at the moment|right now|current temperature)\b", normalized,
+        ):
+            return (
+                "✅ **Resposta direta:** a temperatura instantânea pedida não está confirmada. Tenho a previsão diária para Lisboa."
+                if is_pt else
+                "✅ **Direct answer:** I can't confirm the current temperature. I have the daily forecast for Lisbon."
             )
         no_warnings = bool(
             re.search(
@@ -2349,10 +2385,8 @@ class WeatherAgent(BaseAgent):
 
         unsupported_location = self._extract_unsupported_weather_location(user_message)
         if unsupported_location and extract_aml_municipality_mentions(unsupported_location):
-            # IPMA publishes no daily city forecast for most AML municipalities.
-            # Lisbon's forecast and the Lisbon-district warnings are the nearest
-            # official reference, so answer with them and say so, instead of
-            # leaving a Cascais or Sintra plan without any weather information.
+            # These tools use Lisbon's forecast and district warnings as the
+            # regional reference for other AML municipalities.
             # Accent-insensitive: "Setubal" typed without the accent is "Setúbal".
             location_pattern = "".join(
                 f"[{re.escape(char)}{re.escape(base)}]" if base and base != char.lower() else re.escape(char)

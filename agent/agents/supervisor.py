@@ -65,7 +65,8 @@ _LISBOA_CARD_RE = re.compile(r"\b(?:lisboa|lisbon)\s+card\b")
 # A journey in the same message still needs the transport agent.
 _JOURNEY_REQUEST_RE = re.compile(
     r"\b(?:como\s+(?:vou|chego|ir|posso\s+ir)|how\s+(?:do|can|should)\s+i\s+(?:get|go)|"
-    r"from\s+\S.{0,80}?\s+to\s+\S|de\s+\S.{0,80}?\s+(?:para|ate)\s+\S)"
+    r"from\s+(?!\d+\s*(?:h|hours?)\b)\S.{0,80}?\s+to\s+\S|"
+    r"de\s+(?!\d+\s*(?:h|horas?)\b)\S.{0,80}?\s+(?:para|ate)\s+\S)"
 )
 
 
@@ -797,7 +798,8 @@ class SupervisorAgent(BaseAgent):
             r"\bcompra[-\s]?me\s+(?:bilhetes?|entradas?)\b",
             r"\b(?:quero\s+)?comprar\s+(?:um\s+|uma\s+)?(?:bilhetes?|entradas?|tickets?)\b",
             r"\bcomprar\s+(?:bilhetes?|entradas?)\s+(?:por mim|para mim)\b",
-            r"\bcompra\s+(?:bilhetes?|entradas?)\s+(?:por mim|para mim)\b",
+            r"^compra(?:[- ]me)?\s+(?:(?:\d+|um|uma|dois|duas|tres|quatro|cinco)\s+)?(?:bilhetes?|entradas?)\b",
+            r"^(?:please\s+)?(?:buy|purchase)\s+(?:me\s+)?(?:(?:\d+|a|an|one|two|three|four|five)\s+)?tickets?\b",
             r"\b(?:consegues|consegue|podes|pode|poderias|podias)\s+(?:comprar|reservar|marcar)\s+(?:bilhetes?|entradas?|tickets?|mesa|reserva)\b",
             r"\b(?:can|could)\s+you\s+(?:buy|purchase|book|reserve)\s+(?:tickets?|seats?|a\s+table|a\s+reservation)\b",
         ]
@@ -1304,7 +1306,11 @@ class SupervisorAgent(BaseAgent):
             }
         if _LISBOA_CARD_RE.search(message_lower) and not cls._looks_like_weather_query(message_lower):
             if _JOURNEY_REQUEST_RE.search(message_lower):
-                return None
+                return {
+                    "reasoning": "Journey and Lisboa Card benefits require transport and research",
+                    "agents": ["transport", "researcher"],
+                    "direct_response": None,
+                }
             return {
                 "reasoning": "Direct Lisboa Card override",
                 "agents": ["researcher"],
@@ -1663,7 +1669,8 @@ class SupervisorAgent(BaseAgent):
             and not transport_hit
             and re.search(
                 r"\b(?:que\s+tempo|como\s+est[aá]\s+o\s+tempo|vai\s+chover|"
-                r"previs[aã]o|forecast|weather|avisos?|warnings?)\b",
+                r"previs[aã]o|forecast|weather|avisos?|warnings?|"
+                r"(?:qual|what)\s+(?:e\s+a|is\s+the)\s+(?:temperatura|temperature))\b",
                 message_lower,
             )
             and not re.search(
@@ -2678,11 +2685,14 @@ class SupervisorAgent(BaseAgent):
         if direct_override:
             return direct_override
 
+        card_route = self._single_domain_override(user_message)
+        if card_route and card_route.get("agents") == ["transport", "researcher"] and not self._is_planning_query(user_message):
+            return card_route
+
         defer_single_domain_override = self._should_route_complex_query_with_llm(user_message)
         if not defer_single_domain_override:
-            single_domain_override = self._single_domain_override(user_message)
-            if single_domain_override:
-                return single_domain_override
+            if card_route:
+                return card_route
 
         follow_up_override = self._follow_up_domain_override(user_message, conversation_history)
         if follow_up_override:

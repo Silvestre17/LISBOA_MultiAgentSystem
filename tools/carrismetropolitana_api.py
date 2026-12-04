@@ -1712,11 +1712,11 @@ def get_carris_metropolitana_stop_info(stop_id: str) -> str:
 @tool
 def find_direct_bus_lines(origin: str, destination: str) -> str:
     """
-    Finds Carris Metropolitana bus lines that connect two locations directly.
+    Find Carris Metropolitana candidate lines serving both requested areas.
 
-    This is the BEST TOOL for answering "How do I get from X to Y by bus?" questions.
-    It searches the line data to find buses that serve BOTH the origin AND destination.
-    Also checks for service alerts affecting the routes.
+    Search locality and municipality metadata and check service alerts.
+    A shared locality record does not confirm boarding/alighting stops or their
+    order. Use find_bus_routes for a precise stop-to-stop journey.
 
     Works with:
         - Town/city names: 'Montijo', 'Alcochete', 'Loures'
@@ -1728,7 +1728,7 @@ def find_direct_bus_lines(origin: str, destination: str) -> str:
         destination: Ending location name.
 
     Returns:
-        str: List of direct bus lines with line numbers, route details, and alerts.
+        str: Candidate line numbers, terminals, served areas, and alerts.
     """
     data = fetch_json_with_retry(CARRIS_LINES_URL)
 
@@ -1904,8 +1904,8 @@ def find_direct_bus_lines(origin: str, destination: str) -> str:
                         }
                     )
 
-    # Build response - RESPECT the user's direction: origin → destination
-    response = f"🚌 **Autocarros: {origin.title()} → {destination.title()}**\n\n"
+    # Locality membership does not establish ordered boarding/alighting stops.
+    response = f"🚌 **Carris Metropolitana area candidates: {origin.title()} → {destination.title()}**\n\n"
 
     # Show alerts first if any
     if relevant_alerts:
@@ -1914,7 +1914,11 @@ def find_direct_bus_lines(origin: str, destination: str) -> str:
             response += f"- {alert['header']}\n"
         response += "\n"
 
-    response += f"✅ **{len(direct_lines)} direct line(s) found**\n\n"
+    response += f"ℹ️ **{len(direct_lines)} lines serving both areas**\n\n"
+    response += (
+        "These locality matches do not confirm boarding/alighting stops, direction or departures. "
+        "Give a street or stop for a precise route.\n\n"
+    )
 
     for line in direct_lines[:5]:
         short_name = line["short_name"]
@@ -1934,42 +1938,15 @@ def find_direct_bus_lines(origin: str, destination: str) -> str:
             display_name = long_name.replace(" - ", " ↔ ")
             response += f"    - 📍 **Terminals:** {display_name}\n"
 
-        # Show localities if available, ordered from origin to destination when possible
+        # The catalogue's locality array is not the official stop sequence.
         if localities:
             cleaned_localities = _clean_carris_display_list(localities, max_items=6)
-            origin_idx = -1
-            dest_idx = -1
-            for idx, loc in enumerate(cleaned_localities):
-                loc_norm = normalize(loc)
-                if origin_idx < 0 and (
-                    origin_norm in loc_norm or loc_norm in origin_norm
-                ):
-                    origin_idx = idx
-                if dest_idx < 0 and (dest_norm in loc_norm or loc_norm in dest_norm):
-                    dest_idx = idx
-
-            if origin_idx >= 0 and dest_idx >= 0:
-                if origin_idx < dest_idx:
-                    key_stops = cleaned_localities[origin_idx : dest_idx + 1]
-                else:
-                    key_stops = cleaned_localities[dest_idx : origin_idx + 1][::-1]
-
-                if len(key_stops) > 6:
-                    display_stops = key_stops[:6]
-                    response += f"    - 🚏 **Path:** {' → '.join(display_stops)} (+{len(key_stops) - 6})\n"
-                else:
-                    response += f"    - 🚏 **Path:** {' → '.join(key_stops)}\n"
-            else:
-                key_stops = cleaned_localities[:6]
-                response += f"    - 🚏 **Passes through:** {', '.join(key_stops)}"
-                if len(cleaned_localities) > 6:
-                    response += f" (+{len(cleaned_localities) - 6})"
-                response += "\n"
+            response += f"    - 🚏 **Localities:** {', '.join(cleaned_localities)}\n"
         response += "\n"
 
     if len(direct_lines) > 5:
         other_lines = [line_data["short_name"] for line_data in direct_lines[5:]]
-        response += f"... and {len(other_lines)} more direct lines: {', '.join(other_lines[:10])}\n\n"
+        response += f"... and {len(other_lines)} more candidate lines: {', '.join(other_lines[:10])}\n\n"
 
     response += "💡 **How to use it:** check the direction shown at the stop before boarding.\n"
 
