@@ -283,13 +283,13 @@ The analysis notebook `eval/benchmark_ablation_analysis.ipynb` also exports the 
 
 | Workflow | Trigger | Purpose | Main Output |
 |---|---|---|---|
-| `data_pipeline.yml` | Daily at **04:00 UTC**; manual runs with `events`, `places`, or `both` | Scrape VisitLisboa events daily and places weekly (7+ days after the last successful run, so a failure is retried the next day); each dataset is committed as soon as it is scraped | JSON artifacts committed under `data_collection/webscraping/` |
+| `data_pipeline.yml` | Daily at **04:00 Lisbon time**; manual runs with `events`, `places`, or `both` | Scrape VisitLisboa events daily and places weekly (7+ days after the last successful run, so a failure is retried the next day); each dataset is committed as soon as it is scraped | JSON artifacts committed under `data_collection/webscraping/` |
 | `sync_vector_db.yml` | After successful or failed `Update Lisbon Data` runs on `main`, and on manual dispatch from the default branch | Compares current Events and Places hashes with the completed publication. Restores a compatible checkpoint when available | Versioned ZIP and manifest on the `vector-db-latest` release |
 | `sync_transport_runtime_data.yml` | Daily at **03:25 UTC**; pushes that change the transport release code; manual runs | Refresh the Carris Urban and CP runtime assets | Fixed-name ZIP files and a manifest on the `transport-data-latest` release |
 
 Community Cloud needs no workflow: it follows `main` and picks up new release data through the background refresh.
 
-GitHub Actions schedules run in UTC, so 04:00 UTC is 05:00 in Lisbon during summer time.
+The VisitLisboa workflow uses `Europe/Lisbon`. Its scheduled time is 04:00 UTC in winter and 03:00 UTC in summer. GitHub Actions can delay a run beyond its scheduled time.
 
 ### Vector Sync Protocol
 

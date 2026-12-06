@@ -26,10 +26,11 @@ concurrency:
 
 on:
   schedule:
-    # Daily at 04:00 UTC (GitHub Actions cron schedules always run in UTC)
+    # Daily at 04:00 Lisbon time, including after daylight saving changes
     # - Events: Every day
     # - Places: Weekly, from the date of the last successful run
     - cron: "0 4 * * *"
+      timezone: "Europe/Lisbon"
 
   # Allows manual run via GitHub "Run workflow" button
   workflow_dispatch:

@@ -25,12 +25,12 @@ LISBOA combines live requests, short-lived caches, static local data, scheduled 
 
 | Workflow | Trigger | Output |
 |---|---|---|
-| `data_pipeline.yml` | Daily at **04:00 UTC**; manual runs can target events, places, or both | Events refreshed daily and places weekly (retried the next day after a failed run), committed as VisitLisboa JSON artifacts |
+| `data_pipeline.yml` | Daily at **04:00 Lisbon time**; manual runs can target events, places, or both | Events refreshed daily and places weekly (retried the next day after a failed run), committed as VisitLisboa JSON artifacts |
 | `sync_vector_db.yml` | After successful or failed `Update Lisbon Data` runs and on manual dispatch | Reconciles Events and Places against the last completed release. Complete and staging manifests bind the archive digest and dataset hashes |
 | `sync_transport_runtime_data.yml` | Daily at **03:25 UTC**; pushes that change the transport release code; manual runs | Carris Urban and CP runtime ZIP files and a manifest, replaced in place |
 | `deploy_huggingface_space.yml` | Pushes to `main` that change the app; completed vector or transport syncs; manual runs | Deployment bundle uploaded to the Hugging Face Space |
 
-GitHub Actions schedules run in UTC, so 04:00 UTC is 05:00 in Lisbon during summer time. The Lisboa Aberta metadata snapshot is **not** part of the daily workflow: it is refreshed manually with its collection script, and the selected GeoJSON datasets are fetched at runtime.
+The VisitLisboa workflow uses `Europe/Lisbon`, so its scheduled time stays at 04:00 across daylight saving changes. The Lisboa Aberta metadata snapshot is **not** part of the daily workflow: it is refreshed manually with its collection script, and the selected GeoJSON datasets are fetched at runtime.
 
 ## 🗂️ VisitLisboa Artifacts
 
